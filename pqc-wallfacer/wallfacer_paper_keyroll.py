@@ -85,13 +85,20 @@ KEY_TYPES = {
     64: ("512-bit pre-shared key", "psk"),
 }
 
-# NIST PQC DER OID encodings for identifying OpenSSL 3.5 PEM keys.
+# NIST PQC DER OID encodings for identifying OpenSSL 3.5 PEM keys & X.509 certificates.
 PEM_PQC_OIDS = (
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13", "ML-DSA-87"),
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x12", "ML-DSA-65"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x11", "ML-DSA-44"),
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x03", "ML-KEM-1024"),
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x02", "ML-KEM-768"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x01", "ML-KEM-512"),
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x18", "SLH-DSA-SHA2-256s"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x19", "SLH-DSA-SHA2-256f"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x1e", "SLH-DSA-SHAKE-256s"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x1f", "SLH-DSA-SHAKE-256f"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x14", "SLH-DSA-SHA2-128s"),
+    (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x16", "SLH-DSA-SHA2-192s"),
 )
 
 CLASS_LABEL = {
@@ -102,8 +109,8 @@ CLASS_LABEL = {
 }
 
 
-def _pem_pqc_alg(data: bytes) -> str:
-    """Identify a NIST PQC algorithm OID inside a PEM block, if present."""
+def _pem_pqc_alg(data: bytes, is_cert: bool = False) -> str:
+    """Identify NIST PQC algorithm OID(s) inside a PEM block, if present."""
     lines = [
         ln.strip() for ln in data.splitlines()
         if ln.strip() and not ln.strip().startswith(b"-----")
@@ -112,10 +119,20 @@ def _pem_pqc_alg(data: bytes) -> str:
         der = base64.b64decode(b"".join(lines), validate=False)
     except Exception:
         return ""
+    hits = []
     for oid, name in PEM_PQC_OIDS:
-        if oid in der:
-            return name
-    return ""
+        pos = der.find(oid)
+        if pos != -1:
+            hits.append((pos, name))
+    if not hits:
+        return ""
+    hits.sort(key=lambda x: x[0])
+    if is_cert and len(hits) >= 2:
+        # In X.509 DER, signatureAlgorithm precedes subjectPublicKeyInfo.
+        sig_alg, subj_alg = hits[0][1], hits[-1][1]
+        if sig_alg != subj_alg:
+            return f"{subj_alg} (signed by {sig_alg})"
+    return hits[-1][1] if is_cert else hits[0][1]
 
 
 def detect_key_type(data: bytes) -> tuple:
@@ -123,7 +140,8 @@ def detect_key_type(data: bytes) -> tuple:
     stripped = data.lstrip()
     if stripped.startswith(b"-----BEGIN "):
         first = stripped.splitlines()[0]
-        alg = _pem_pqc_alg(stripped)
+        is_cert = b"CERTIFICATE" in first
+        alg = _pem_pqc_alg(stripped, is_cert=is_cert)
         prefix = f"{alg} " if alg else "PEM "
         if b"ENCRYPTED PRIVATE KEY" in first:
             return (f"{prefix}encrypted private key (PKCS#8)", "secret-key")
@@ -131,7 +149,7 @@ def detect_key_type(data: bytes) -> tuple:
             return (f"{prefix}SECRET key (PEM)", "secret-key")
         if b"PUBLIC KEY" in first:
             return (f"{prefix}public key (PEM)", "public")
-        if b"CERTIFICATE" in first:
+        if is_cert:
             return (f"{prefix}X.509 certificate (PEM)", "public")
     return KEY_TYPES.get(len(data), (f"{len(data)}-byte key material", "unknown"))
 
@@ -548,6 +566,9 @@ def reassemble_frames(args, unseal: bool = True):
     frames = {}
     manifest = None
     kid_seen = set()
+    want_kid = getattr(args, "kid", None)
+    if want_kid:
+        want_kid = want_kid.strip().upper()
     for path in args.inputs:
         texts = read_qr_texts(path)
         new = 0
@@ -556,6 +577,8 @@ def reassemble_frames(args, unseal: bool = True):
             if not f:
                 continue
             kid, idx, tot, payload = f
+            if want_kid and kid != want_kid:
+                continue
             kid_seen.add(kid)
             if idx == 0:
                 manifest = json.loads(payload)
@@ -564,7 +587,7 @@ def reassemble_frames(args, unseal: bool = True):
                 new += 1
         print(f"  {path}: {new} new frames")
     if len(kid_seen) > 1:
-        sys.exit(f"Mixed key-rolls in input: KIDs {sorted(kid_seen)}")
+        sys.exit(f"Mixed key-rolls in input: KIDs {sorted(kid_seen)} (pass --kid <KID> to select one)")
     if not frames:
         sys.exit("No valid WFK1 frames found")
     tot = next(iter(frames.values()))[1]
@@ -706,6 +729,180 @@ def cmd_encode(args):
             print("  " + line)
 
 
+def write_ceremony_pdf(path: str, record: dict, qr_items: list, ecc: str,
+                       cols: int, rows: int, node: str) -> int:
+    """Render numbered A4 ceremony sheets recording both cold root SHA3-256 fingerprints
+    and scannable WFK1 QR frames for dual artifact-signing public keys."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.pdfgen import canvas
+
+    W, H = A4
+    margin = 12 * mm
+    head = 16 * mm
+    foot = 10 * mm
+    cell_w = (W - 2 * margin) / cols
+    cell_h = (H - 2 * margin - head - foot) / rows
+    label_h = 7 * mm
+    qsize = min(cell_w - 4 * mm, cell_h - label_h - 2 * mm)
+
+    per_page = cols * rows
+    qr_pages = -(-len(qr_items) // per_page) if qr_items else 0
+    pages = 1 + qr_pages
+    cid = record["ceremony_sha3_256"][:8]
+
+    c = canvas.Canvas(path, pagesize=A4)
+    c.setTitle(f"Wallfacer Dual-Family Ceremony {cid}")
+    c.setAuthor("ThereminQ-PQC wallfacer_paper_keyroll.py")
+
+    def header_footer(page_no: int, title: str):
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(margin, H - margin - 5 * mm, title)
+        c.setFont("Helvetica", 8)
+        c.drawString(margin, H - margin - 10 * mm,
+                     "RESTRICTED : Dual-Family PQC Cold Roots & Artifact Public Keys (Rev 2 Ceremony)")
+        c.drawRightString(W - margin, H - margin - 5 * mm, f"CEREMONY {cid}")
+        c.drawRightString(W - margin, H - margin - 10 * mm, f"Sheet {page_no} / {pages}")
+        c.setLineWidth(0.5)
+        c.line(margin, H - margin - head + 2 * mm, W - margin, H - margin - head + 2 * mm)
+        c.line(margin, margin + foot - 2 * mm, W - margin, margin + foot - 2 * mm)
+        c.setFont("Courier", 7)
+        c.drawString(margin, margin + 2 * mm,
+                     "CEREMONY SHA3-256 " + record["ceremony_sha3_256"][:32] + " " + record["ceremony_sha3_256"][32:])
+        c.drawRightString(W - margin, margin + 2 * mm, "WFK1 dual-family trust ceremony")
+
+    header_footer(1, "WALLFACER DUAL-FAMILY PQC CEREMONY SHEET")
+    y = H - margin - head - 6 * mm
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(margin, y, f"Node / Enclave: {node or '-'}    QR Provisioning Symbols: {len(qr_items)} across {qr_pages} sheet(s)")
+    y -= 7 * mm
+
+    sections = [
+        ("Cold Root A — SLH-DSA-SHA2-256s (10y Hash-Only Anchor)", record["cold_root_a"]),
+        ("Cold Root B — ML-DSA-87 (10y Chromium 156 Bridge Root)", record["cold_root_b"]),
+        ("Artifact Public Key A — SLH-DSA-SHA2-256s (FIPS 205)", record["artifact_slh_pub"]),
+        ("Artifact Public Key B — ML-DSA-87 (FIPS 204)", record["artifact_mldsa_pub"]),
+    ]
+    for heading, entry in sections:
+        c.setFont("Helvetica-Bold", 9.5)
+        kid_tag = f"  [QR KID {entry['kid']}]" if entry.get("kid") else ""
+        c.drawString(margin, y, f"{heading}{kid_tag}")
+        y -= 4.5 * mm
+        c.setFont("Helvetica", 8.5)
+        c.drawString(margin + 3 * mm, y,
+                     f"File: {entry['filename']}  |  Detected: {entry['type']}  |  {entry['len']:,} bytes")
+        y -= 5 * mm
+        c.setFont("Courier-Bold", 10.5)
+        for line in fp_groups(entry["sha3_256"]):
+            c.drawString(margin + 3 * mm, y, line)
+            y -= 5 * mm
+        y -= 4 * mm
+
+    c.setFont("Helvetica-Bold", 9.5)
+    c.drawString(margin, y, "Enclave Provisioning & Verification")
+    y -= 5 * mm
+    c.setFont("Helvetica", 8.5)
+    for step in (
+        "1. Confirm both Cold Root SHA3-256 fingerprints out-of-band against wf-ca / pqc-ca trust.",
+        f"2. Decode SLH-DSA pubkey: wf-keyroll decode <pdf/scans> --kid {record['artifact_slh_pub']['kid']} -o artifact-slh.pub.pem --expect <SHA3>",
+        f"3. Decode ML-DSA pubkey:  wf-keyroll decode <pdf/scans> --kid {record['artifact_mldsa_pub']['kid']} -o artifact-mldsa.pub.pem --expect <SHA3>",
+        "4. Mount both public keys read-only (:ro) into wallfacer/inference and wallfacer/gateway.",
+    ):
+        c.drawString(margin + 3 * mm, y, step)
+        y -= 4.5 * mm
+    c.showPage()
+
+    for p in range(qr_pages):
+        header_footer(p + 2, f"CEREMONY PUBLIC-KEY QR FRAMES  {p * per_page + 1:02d}"
+                             f"..{min((p + 1) * per_page, len(qr_items)):02d} of {len(qr_items):02d}")
+        for k in range(per_page):
+            i = p * per_page + k
+            if i >= len(qr_items):
+                break
+            tag, frame = qr_items[i]
+            r, col = divmod(k, cols)
+            cx = margin + col * cell_w + (cell_w - qsize) / 2
+            cy = H - margin - head - (r + 1) * cell_h + label_h
+            draw_qr(c, frame, cx, cy, qsize, None, ecc)
+            parts = frame.split(":")
+            c.setFont("Courier-Bold", 7.5)
+            c.drawCentredString(cx + qsize / 2, cy - 3.5 * mm,
+                                f"{tag} {parts[1]} {parts[2]}/{parts[3]}")
+        c.showPage()
+
+    c.save()
+    return pages
+
+
+def cmd_ceremony(args):
+    """Record SHA3-256 fingerprints for both 10-year cold roots and provision dual artifact
+    public keys onto numbered A4 QR sheets + optional JSON audit log (Rev 2 Phase 1 & 3)."""
+    def load_public_item(path: str, role_name: str, encode_qr: bool):
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if not raw:
+            sys.exit(f"{role_name} ({path}) is empty")
+        lbl, klass = detect_key_type(raw)
+        if klass == "secret-key":
+            sys.exit(f"REFUSED: {role_name} ({path}) is a private key ({lbl}); ceremony sheets accept public keys/roots only")
+        fp = fingerprint(raw)
+        entry = {
+            "filename": os.path.basename(path),
+            "type": lbl,
+            "len": len(raw),
+            "sha3_256": fp,
+        }
+        frames = []
+        if encode_qr:
+            frames, man = build_frames(raw, lbl, "public", args.qr_version, args.ecc)
+            entry["kid"] = man["sha3_256"][:8]
+            entry["frames"] = man["frames"] + 1
+        return entry, frames
+
+    root_a, root_a_frames = load_public_item(args.slh_root, "Cold Root A (SLH-DSA)", args.include_root_qrs)
+    root_b, root_b_frames = load_public_item(args.mldsa_root, "Cold Root B (ML-DSA)", args.include_root_qrs)
+    pub_slh, slh_frames = load_public_item(args.slh_pub, "Artifact SLH-DSA public key", True)
+    pub_mld, mld_frames = load_public_item(args.mldsa_pub, "Artifact ML-DSA public key", True)
+
+    qr_items = []
+    if args.include_root_qrs:
+        qr_items += [("ROOT-SLH", f) for f in root_a_frames]
+        qr_items += [("ROOT-MLD", f) for f in root_b_frames]
+    qr_items += [("ART-SLH", f) for f in slh_frames]
+    qr_items += [("ART-MLD", f) for f in mld_frames]
+
+    record = {
+        "format": "wf-ceremony-v2",
+        "node": args.node or "",
+        "cold_root_a": root_a,
+        "cold_root_b": root_b,
+        "artifact_slh_pub": pub_slh,
+        "artifact_mldsa_pub": pub_mld,
+    }
+    canon = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    record["ceremony_sha3_256"] = fingerprint(canon)
+
+    pages = None
+    if args.output:
+        pages = write_ceremony_pdf(args.output, record, qr_items, args.ecc,
+                                   args.cols, args.rows, args.node)
+    if args.frames_out:
+        all_frames = [f for _, f in qr_items]
+        write_secret_file(args.frames_out, ("\n".join(all_frames) + "\n").encode("ascii"), mode=0o600)
+    if args.log:
+        write_secret_file(args.log, (json.dumps(record, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+    print(f"Ceremony  {record['ceremony_sha3_256'][:8]}")
+    print(f"Root A    {root_a['type']}  SHA3-256 {root_a['sha3_256']}")
+    print(f"Root B    {root_b['type']}  SHA3-256 {root_b['sha3_256']}")
+    print(f"Art SLH   KID {pub_slh['kid']}  SHA3-256 {pub_slh['sha3_256']}")
+    print(f"Art MLDSA KID {pub_mld['kid']}  SHA3-256 {pub_mld['sha3_256']}")
+    if pages is not None:
+        print(f"Sheets    {pages} (A4) -> {args.output}")
+    if args.log:
+        print(f"AuditLog  {args.log}")
+
+
 def cmd_psk(args):
     data = secrets.token_bytes(args.bytes)
     fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -751,6 +948,7 @@ def main():
     d = sub.add_parser("decode", help="scans / PDF / text dumps -> key file")
     d.add_argument("inputs", nargs="+", help="PNG/JPG scans, PDF, or .txt (one frame per line)")
     d.add_argument("-o", "--output", required=True)
+    d.add_argument("--kid", help="select a specific 8-hex KID from multi-key ceremony sheets")
     d.add_argument("--expect", help="SHA3-256 read back from the sender, hex")
     d.add_argument("--write-checksum", action="store_true",
                    help="also write <output>.sha3_256 (mode 600) for gateway startup verification")
@@ -759,11 +957,31 @@ def main():
 
     v = sub.add_parser("verify", help="verify scans / PDF / text dumps without writing key")
     v.add_argument("inputs", nargs="+", help="PNG/JPG scans, PDF, or .txt (one frame per line)")
+    v.add_argument("--kid", help="select a specific 8-hex KID from multi-key ceremony sheets")
     v.add_argument("--expect", help="SHA3-256 read back from the sender, hex")
     v.add_argument("--no-unseal", action="store_true",
                    help="check WFK1 framing and roll SHA3-256 without prompting for passphrase")
     _add_passphrase_args(v)
     v.set_defaults(func=cmd_verify)
+
+    c = sub.add_parser("ceremony",
+                       help="record dual 10y cold root SHA3-256 fingerprints & provision dual artifact public keys on A4 QR sheets")
+    c.add_argument("--slh-root", required=True, help="Cold Root A (SLH-DSA-SHA2-256s) root certificate PEM")
+    c.add_argument("--mldsa-root", required=True, help="Cold Root B (ML-DSA-87) root certificate PEM")
+    c.add_argument("--slh-pub", required=True, help="SLH-DSA-SHA2-256s artifact public key PEM")
+    c.add_argument("--mldsa-pub", required=True, help="ML-DSA-87 artifact public key PEM")
+    c.add_argument("-o", "--output", default="ceremony-keyroll.pdf",
+                   help="output A4 ceremony PDF (pass '' to skip PDF)")
+    c.add_argument("--log", help="optional JSON ceremony fingerprint audit log path")
+    c.add_argument("--frames-out", help="optional raw WFK1 frame dump path")
+    c.add_argument("--include-root-qrs", action="store_true",
+                   help="also include full root certificate PEM QR frames on data sheets")
+    c.add_argument("--qr-version", type=int, default=40, choices=range(10, 41), metavar="10..40")
+    c.add_argument("--ecc", default="M", choices="LMQH")
+    c.add_argument("--cols", type=int, default=3)
+    c.add_argument("--rows", type=int, default=4)
+    c.add_argument("--node", default="", help="enclave / ceremony identifier")
+    c.set_defaults(func=cmd_ceremony)
 
     p = sub.add_parser("psk", help="generate a random pre-shared key file")
     p.add_argument("-o", "--output", required=True)
@@ -776,4 +994,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

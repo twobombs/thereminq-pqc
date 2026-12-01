@@ -22,7 +22,9 @@ WF_RP_PORT=${WF_RP_PORT:-9999}
 WF_WG_PORT=$((WF_RP_PORT + 1))            # rp always uses rosenpass port + 1 for WireGuard
 WF_WG_DEV=${WF_WG_DEV:-rosenpass0}
 WF_BUNDLE=${WF_BUNDLE:-/bundle}
-WF_OVERLAY_PUB=${WF_OVERLAY_PUB:-/trust/overlay.pub.pem}
+WF_OVERLAY_SLH_PUB=${WF_OVERLAY_SLH_PUB:-/trust/overlay-slh.pub.pem}
+WF_OVERLAY_MLDSA_PUB=${WF_OVERLAY_MLDSA_PUB:-/trust/overlay-mldsa.pub.pem}
+WF_VERIFY_POLICY=${WF_VERIFY_POLICY:-dual-and}
 WF_SECRET=${WF_SECRET:-/secret}
 WF_KEY_RELAY=${WF_KEY_RELAY:-radio}       # radio (default) or paper-qr (air-gapped paper QR relay)
 WF_PQSK_SHA3_256=${WF_PQSK_SHA3_256:-}    # optional SHA3-256 hex pin for $WF_SECRET/pqsk
@@ -36,7 +38,9 @@ log() { printf '%s gateway %s\n' "$(date -u +%FT%TZ)" "$*"; }
 die() { log "FATAL $*"; exit 1; }
 
 # ---------- 1. bundle & PQC private key ----------
-wf-verify "$WF_BUNDLE" "$WF_OVERLAY_PUB" || die "peer bundle failed verification"
+wf-verify --role bundle --policy "$WF_VERIFY_POLICY" \
+    --slh-pub "$WF_OVERLAY_SLH_PUB" --mldsa-pub "$WF_OVERLAY_MLDSA_PUB" \
+    "$WF_BUNDLE" || die "peer bundle failed verification"
 serial=$(tr -cd '0-9' < "$WF_BUNDLE/SERIAL")
 [ -n "$serial" ] || die "bundle SERIAL empty"
 last=0

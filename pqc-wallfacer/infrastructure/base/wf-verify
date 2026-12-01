@@ -1,59 +1,330 @@
 #!/bin/sh
-# wf-verify <dir> <pubkey.pem>
+# wf-verify — Wallfacer fail-closed dual-family artifact verifier (wf-dual-sig-v2).
 #
-# Fail-closed artifact check (PRV-03, PRV-04, PRV-05, WF-02).
-#   1. <dir>/MANIFEST.sha384 must carry a valid ML-DSA-87 signature in MANIFEST.sha384.sig
-#   2. the manifest may not contain absolute paths or '..'
-#   3. every regular file in <dir> must be listed, and every listed file must be present
-#   4. every SHA-384 must match
-# Exit 0 only when all four hold. Any other outcome exits non-zero and prints REFUSED.
+# Enforces FIPS 205 (SLH-DSA-SHA2-256s) + FIPS 204 (ML-DSA-87) AND-combiner with
+# zero-resign emergency hash-only fallback (PRV-03..PRV-05, WF-02, Rev 2 Rec 1).
+#
+# Usage:
+#   wf-verify --role <gguf|bundle|container|pki|config>
+#             [--policy <dual-and|hash-only>]
+#             [--sig <path.wfsig2>]
+#             [--slh-pub <artifact-slh.pub.pem>]
+#             [--mldsa-pub <artifact-mldsa.pub.pem>]
+#             <target-file-or-dir> [<slh-pub.pem> [<mldsa-pub.pem>]]
+#
+# Environment defaults:
+#   WF_VERIFY_POLICY   dual-and (default) | hash-only
+#   WF_SLH_PUB         pinned SLH-DSA-SHA2-256s public key PEM
+#   WF_MLDSA_PUB       pinned ML-DSA-87 public key PEM
+#
+# Architectural invariants:
+#   1. Strips ambient OPENSSL_CONF and OPENSSL_MODULES; forces '-provider default'.
+#   2. Asserts exact public key algorithm identity via 'openssl pkey -pubin -text -noout'.
+#   3. Verifies public key SPKI DER SHA3-256 fingerprints embedded inside the signed manifest.
+#   4. Enforces FIPS 204/205 context-string 'wf-dual-sig-v2:<role>:<alg>' domain separation.
+#   5. Streams every artifact in 4 MiB chunks through both SHA3-256 (Keccak) and SHA-512
+#      (Merkle-Damgard) in a single pass, verifying exact byte count and filename / file-set.
 
 set -eu
 
+ROLE=""
+POLICY=${WF_VERIFY_POLICY:-dual-and}
+SIG_OVERRIDE=""
+SLH_PUB=${WF_SLH_PUB:-}
+MLDSA_PUB=${WF_MLDSA_PUB:-}
+TARGET=""
+
+usage() {
+    cat >&2 <<'EOF'
+usage: wf-verify --role <gguf|bundle|container|pki|config> [--policy <dual-and|hash-only>]
+                 [--sig <file.wfsig2>] [--slh-pub <slh.pub.pem>] [--mldsa-pub <mldsa.pub.pem>]
+                 <target> [<slh.pub.pem> [<mldsa.pub.pem>]]
+EOF
+    exit 2
+}
+
 refuse() {
-    echo "wf-verify: REFUSED $DIR: $1" >&2
+    echo "wf-verify: REFUSED ${TARGET:-<unset>}: $1" >&2
     exit "${2:-1}"
 }
 
-[ "$#" -eq 2 ] || { echo "usage: wf-verify <dir> <pubkey.pem>" >&2; exit 2; }
-DIR=$1
-PUB=$2
-MAN="$DIR/MANIFEST.sha384"
-SIG="$MAN.sig"
+ossl() {
+    env -u OPENSSL_CONF -u OPENSSL_MODULES openssl "$@"
+}
 
-[ -d "$DIR" ] || refuse "not a directory" 2
-[ -f "$PUB" ] || refuse "public key $PUB missing" 2
-[ -f "$MAN" ] && [ -f "$SIG" ] || refuse "unsigned (no MANIFEST.sha384 + .sig)" 3
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --role)
+            [ "$#" -ge 2 ] || usage
+            ROLE=$2; shift 2 ;;
+        --policy)
+            [ "$#" -ge 2 ] || usage
+            POLICY=$2; shift 2 ;;
+        --sig)
+            [ "$#" -ge 2 ] || usage
+            SIG_OVERRIDE=$2; shift 2 ;;
+        --slh-pub)
+            [ "$#" -ge 2 ] || usage
+            SLH_PUB=$2; shift 2 ;;
+        --mldsa-pub)
+            [ "$#" -ge 2 ] || usage
+            MLDSA_PUB=$2; shift 2 ;;
+        -h|--help)
+            usage ;;
+        --)
+            shift; break ;;
+        -*)
+            refuse "unknown option $1" 2 ;;
+        *)
+            break ;;
+    esac
+done
 
-# 1. Key must be ML-DSA-87, and the signature must verify.
-openssl pkey -pubin -in "$PUB" -noout -text 2>/dev/null | head -n 1 | grep -q 'ML-DSA-87' \
-    || refuse "verification key is not ML-DSA-87" 4
-openssl pkeyutl -verify -pubin -inkey "$PUB" -rawin -in "$MAN" -sigfile "$SIG" >/dev/null 2>&1 \
-    || refuse "bad signature" 5
+if [ "$#" -ge 1 ]; then TARGET=$1; shift; fi
+if [ "$#" -ge 1 ]; then SLH_PUB=$1; shift; fi
+if [ "$#" -ge 1 ]; then MLDSA_PUB=$1; shift; fi
+[ "$#" -eq 0 ] || usage
 
-# 2. Paths: relative, no traversal, conservative character set.
-PATHS=$(cut -d ' ' -f 3- "$MAN")
-[ -n "$PATHS" ] || refuse "empty manifest" 6
-if printf '%s\n' "$PATHS" | grep -Eq '^/|(^|/)\.\.(/|$)|[^A-Za-z0-9._/+-]'; then
-    refuse "manifest contains unsafe paths" 6
+[ -n "$TARGET" ] || usage
+[ -n "$ROLE" ] || refuse "missing required --role (gguf|bundle|container|pki|config)" 2
+
+case "$ROLE" in
+    gguf|bundle|container|pki|config) ;;
+    *) refuse "invalid role '$ROLE' (allowed: gguf, bundle, container, pki, config)" 2 ;;
+esac
+
+case "$POLICY" in
+    dual-and|hash-only) ;;
+    *) refuse "invalid policy '$POLICY' (allowed: dual-and, hash-only)" 2 ;;
+esac
+
+if [ -d "$TARGET" ]; then
+    EXP_MODE="dir"
+    SIG_FILE=${SIG_OVERRIDE:-"$TARGET/MANIFEST.wfsig2"}
+elif [ -f "$TARGET" ]; then
+    EXP_MODE="file"
+    SIG_FILE=${SIG_OVERRIDE:-"$TARGET.wfsig2"}
+else
+    refuse "target not found (expected regular file or directory)" 2
 fi
 
-# 3. Exact file set: nothing unsigned may sit next to a signed artifact.
+[ -f "$SIG_FILE" ] || refuse "unsigned (missing $SIG_FILE)" 3
+[ -n "$SLH_PUB" ] && [ -f "$SLH_PUB" ] || refuse "SLH-DSA-SHA2-256s public key missing (${SLH_PUB:-unset})" 2
+if [ "$POLICY" = "dual-and" ]; then
+    [ -n "$MLDSA_PUB" ] && [ -f "$MLDSA_PUB" ] || refuse "ML-DSA-87 public key missing (${MLDSA_PUB:-unset})" 2
+fi
+
+# 1. Fail-closed provider & exact algorithm identity pinning.
+SLH_HDR=$(ossl pkey -provider default -pubin -in "$SLH_PUB" -text -noout 2>/dev/null | head -n 1 || true)
+[ "$SLH_HDR" = "SLH-DSA-SHA2-256s Public-Key:" ] \
+    || refuse "SLH public key algorithm mismatch (got '${SLH_HDR:-invalid}', expected 'SLH-DSA-SHA2-256s Public-Key:')" 4
+
+SLH_SPKI_FP=$(ossl pkey -provider default -pubin -in "$SLH_PUB" -outform DER 2>/dev/null \
+    | ossl dgst -provider default -sha3-256 -r 2>/dev/null | awk '{print toupper($1)}')
+[ "${#SLH_SPKI_FP}" -eq 64 ] || refuse "failed to compute SLH-DSA SPKI SHA3-256 fingerprint" 4
+
+MLDSA_SPKI_FP=""
+if [ "$POLICY" = "dual-and" ]; then
+    MLDSA_HDR=$(ossl pkey -provider default -pubin -in "$MLDSA_PUB" -text -noout 2>/dev/null | head -n 1 || true)
+    [ "$MLDSA_HDR" = "ML-DSA-87 Public-Key:" ] \
+        || refuse "ML-DSA public key algorithm mismatch / downgrade refused (got '${MLDSA_HDR:-invalid}', expected 'ML-DSA-87 Public-Key:')" 4
+    MLDSA_SPKI_FP=$(ossl pkey -provider default -pubin -in "$MLDSA_PUB" -outform DER 2>/dev/null \
+        | ossl dgst -provider default -sha3-256 -r 2>/dev/null | awk '{print toupper($1)}')
+    [ "${#MLDSA_SPKI_FP}" -eq 64 ] || refuse "failed to compute ML-DSA-87 SPKI SHA3-256 fingerprint" 4
+fi
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
-printf '%s\n' "$PATHS" | sort > "$TMP/listed"
-( cd "$DIR" && find . -type f ! -name MANIFEST.sha384 ! -name MANIFEST.sha384.sig ) \
-    | sed 's|^\./||' | sort > "$TMP/present"
-if ! cmp -s "$TMP/listed" "$TMP/present"; then
-    echo "wf-verify: file set differs from manifest (< listed only, > present only):" >&2
-    comm -3 "$TMP/listed" "$TMP/present" | sed 's/^\t/> /; t; s/^/< /' >&2
-    refuse "file set mismatch" 7
+
+# 2. Strict envelope parsing of .wfsig2 into manifest + base64 signature blocks.
+awk -v man="$TMP/manifest.txt" -v slh="$TMP/slh.b64" -v mld="$TMP/mldsa.b64" '
+BEGIN { st = 0; m_cnt = 0; s_cnt = 0; l_cnt = 0 }
+{
+    sub(/\r$/, "")
+    if (st == 0) {
+        if ($0 == "-----BEGIN WF-DUAL-SIG-V2 MANIFEST-----") { st = 1; next }
+        exit 10
+    }
+    if (st == 1) {
+        if ($0 == "-----END WF-DUAL-SIG-V2 MANIFEST-----") { st = 2; next }
+        print $0 > man
+        m_cnt++
+        next
+    }
+    if (st == 2) {
+        if ($0 == "-----BEGIN SLH-DSA-SHA2-256s SIGNATURE-----") { st = 3; next }
+        exit 11
+    }
+    if (st == 3) {
+        if ($0 == "-----END SLH-DSA-SHA2-256s SIGNATURE-----") { st = 4; next }
+        if ($0 !~ /^[A-Za-z0-9+\/=]+$/) exit 12
+        print $0 > slh
+        s_cnt++
+        next
+    }
+    if (st == 4) {
+        if ($0 == "-----BEGIN ML-DSA-87 SIGNATURE-----") { st = 5; next }
+        exit 13
+    }
+    if (st == 5) {
+        if ($0 == "-----END ML-DSA-87 SIGNATURE-----") { st = 6; next }
+        print $0 > mld
+        l_cnt++
+        next
+    }
+    exit 14
+}
+END {
+    if (st != 6 || m_cnt < 8 || s_cnt < 1) exit 15
+}
+' "$SIG_FILE" || refuse "malformed .wfsig2 envelope" 5
+
+# 3. Decode & canonically check signature blocks; verify FIPS 204/205 context-bound signatures FIRST.
+base64 -d < "$TMP/slh.b64" > "$TMP/slh.sig" 2>/dev/null \
+    || refuse "corrupt SLH-DSA-SHA2-256s base64 signature" 5
+base64 -w 64 < "$TMP/slh.sig" > "$TMP/slh.b64.chk"
+cmp -s "$TMP/slh.b64" "$TMP/slh.b64.chk" \
+    || refuse "non-canonical SLH-DSA-SHA2-256s base64 signature" 5
+
+ossl pkeyutl -provider default -verify -pubin -inkey "$SLH_PUB" \
+    -rawin -in "$TMP/manifest.txt" -sigfile "$TMP/slh.sig" \
+    -pkeyopt "context-string:wf-dual-sig-v2:${ROLE}:SLH-DSA-SHA2-256s" >/dev/null 2>&1 \
+    || refuse "SLH-DSA-SHA2-256s signature verification failed (role=$ROLE)" 5
+
+if [ "$POLICY" = "dual-and" ]; then
+    [ -s "$TMP/mldsa.b64" ] || refuse "missing ML-DSA-87 signature under dual-and policy" 5
+    grep -Eq '^[A-Za-z0-9+/=]+$' "$TMP/mldsa.b64" || refuse "corrupt ML-DSA-87 signature characters" 5
+    base64 -d < "$TMP/mldsa.b64" > "$TMP/mldsa.sig" 2>/dev/null \
+        || refuse "corrupt ML-DSA-87 base64 signature" 5
+    base64 -w 64 < "$TMP/mldsa.sig" > "$TMP/mldsa.b64.chk"
+    cmp -s "$TMP/mldsa.b64" "$TMP/mldsa.b64.chk" \
+        || refuse "non-canonical ML-DSA-87 base64 signature" 5
+
+    ossl pkeyutl -provider default -verify -pubin -inkey "$MLDSA_PUB" \
+        -rawin -in "$TMP/manifest.txt" -sigfile "$TMP/mldsa.sig" \
+        -pkeyopt "context-string:wf-dual-sig-v2:${ROLE}:ML-DSA-87" >/dev/null 2>&1 \
+        || refuse "ML-DSA-87 signature verification failed (role=$ROLE)" 5
 fi
 
-# 4. Hashes.
-( cd "$DIR" && sha384sum --strict --quiet -c MANIFEST.sha384 ) >/dev/null 2>&1 \
-    || refuse "hash mismatch" 8
+# 4. Validate canonical manifest header fields, cryptographic key binding, and file entries.
+awk -v exp_role="$ROLE" \
+    -v exp_mode="$EXP_MODE" \
+    -v exp_slh_fp="$SLH_SPKI_FP" \
+    -v exp_mld_fp="$MLDSA_SPKI_FP" \
+    -v policy="$POLICY" \
+    -v entries="$TMP/entries.txt" \
+    -v paths="$TMP/listed.txt" '
+NR == 1 { if ($0 != "format=wf-dual-sig-v2") exit 21; next }
+NR == 2 { if ($0 != "role=" exp_role) exit 22; next }
+NR == 3 { if ($0 != "mode=" exp_mode) exit 23; next }
+NR == 4 { if ($0 != "slh_dsa_alg=SLH-DSA-SHA2-256s") exit 24; next }
+NR == 5 { if ($0 != "slh_dsa_spki_sha3_256=" exp_slh_fp) exit 25; next }
+NR == 6 { if ($0 != "ml_dsa_alg=ML-DSA-87") exit 26; next }
+NR == 7 {
+    if ($0 !~ /^ml_dsa_spki_sha3_256=[0-9A-F]{64}$/) exit 27
+    if (policy == "dual-and" && $0 != "ml_dsa_spki_sha3_256=" exp_mld_fp) exit 28
+    next
+}
+{
+    if ($0 !~ /^file=/) exit 29
+    line = substr($0, 6)
+    n = split(line, a, " ")
+    if (n != 4) exit 30
+    p = a[1]; b = a[2]; h3 = a[3]; h5 = a[4]
+    if (p == "" || p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/ || p ~ /[^A-Za-z0-9._\/+-]/) exit 31
+    if (b !~ /^(0|[1-9][0-9]*)$/) exit 32
+    if (h3 !~ /^[0-9A-F]{64}$/) exit 33
+    if (h5 !~ /^[0-9A-F]{128}$/) exit 34
+    if (prev != "" && p <= prev) exit 35
+    prev = p
+    fcnt++
+    print p, b, h3, h5 > entries
+    print p > paths
+}
+END {
+    if (fcnt < 1) exit 36
+    if (exp_mode == "file" && fcnt != 1) exit 37
+}
+' "$TMP/manifest.txt" || {
+    rc=$?
+    case "$rc" in
+        22) refuse "manifest role mismatch (expected role=$ROLE)" 6 ;;
+        23) refuse "manifest mode mismatch (expected mode=$EXP_MODE)" 6 ;;
+        25|28) refuse "manifest SPKI SHA3-256 key-binding mismatch" 4 ;;
+        31) refuse "manifest contains unsafe path" 6 ;;
+        *)  refuse "invalid canonical manifest structure (code $rc)" 6 ;;
+    esac
+}
+
+# 5. Verify exact filename (file mode) or exact directory file set (dir mode).
+if [ "$EXP_MODE" = "file" ]; then
+    EXP_NAME=$(basename -- "$TARGET")
+    GOT_NAME=$(cat "$TMP/listed.txt")
+    [ "$GOT_NAME" = "$EXP_NAME" ] \
+        || refuse "filename mismatch (manifest has '$GOT_NAME', target is '$EXP_NAME')" 7
+else
+    NON_REG=$(cd "$TARGET" && find . -mindepth 1 ! -type d ! -type f)
+    [ -z "$NON_REG" ] || refuse "directory contains non-regular files or symlinks" 7
+    SIG_BASE=$(basename -- "$SIG_FILE")
+    SIG_IN_DIR=""
+    if [ "$(cd "$TARGET" && pwd)" = "$(cd "$(dirname -- "$SIG_FILE")" && pwd)" ]; then
+        SIG_IN_DIR=$SIG_BASE
+    fi
+    if [ -n "$SIG_IN_DIR" ]; then
+        ( cd "$TARGET" && find . -type f ! -name "$SIG_IN_DIR" ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/present.txt"
+    else
+        ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/present.txt"
+    fi
+    if ! cmp -s "$TMP/listed.txt" "$TMP/present.txt"; then
+        echo "wf-verify: file set differs from manifest (< listed only, > present only):" >&2
+        comm -3 "$TMP/listed.txt" "$TMP/present.txt" | sed 's/^\t/> /; t; s/^/< /' >&2
+        refuse "file set mismatch" 7
+    fi
+fi
+
+# 6. Stream every file in 4 MiB chunks through both SHA3-256 and SHA-512 in one sequential pass.
+stream_verify_one() {
+    sv_file=$1
+    sv_exp_bytes=$2
+    sv_exp_sha3=$3
+    sv_exp_sha512=$4
+
+    [ -f "$sv_file" ] || refuse "missing file $sv_file" 7
+    sv_stat_bytes=$(stat -Lc '%s' -- "$sv_file" 2>/dev/null) || refuse "cannot stat $sv_file" 8
+    [ "$sv_stat_bytes" = "$sv_exp_bytes" ] \
+        || refuse "byte count mismatch on $sv_file (expected $sv_exp_bytes, got $sv_stat_bytes)" 8
+
+    rm -f "$TMP/p_sha3" "$TMP/p_sha512" "$TMP/h_sha3" "$TMP/h_sha512"
+    mkfifo "$TMP/p_sha3" "$TMP/p_sha512"
+    ossl dgst -provider default -sha3-256 -r < "$TMP/p_sha3" > "$TMP/h_sha3" &
+    sv_pid1=$!
+    ossl dgst -provider default -sha512 -r < "$TMP/p_sha512" > "$TMP/h_sha512" &
+    sv_pid2=$!
+    sv_stream_bytes=$(dd if="$sv_file" bs=4194304 status=none | tee "$TMP/p_sha3" "$TMP/p_sha512" | wc -c | tr -d '[:space:]')
+    wait "$sv_pid1" || refuse "SHA3-256 stream failed on $sv_file" 8
+    wait "$sv_pid2" || refuse "SHA-512 stream failed on $sv_file" 8
+
+    [ "$sv_stream_bytes" = "$sv_exp_bytes" ] \
+        || refuse "streamed byte count mismatch on $sv_file (expected $sv_exp_bytes, read $sv_stream_bytes)" 8
+
+    sv_got_sha3=$(awk '{print toupper($1)}' "$TMP/h_sha3")
+    sv_got_sha512=$(awk '{print toupper($1)}' "$TMP/h_sha512")
+    [ "$sv_got_sha3" = "$sv_exp_sha3" ] \
+        || refuse "SHA3-256 digest mismatch on $sv_file" 8
+    [ "$sv_got_sha512" = "$sv_exp_sha512" ] \
+        || refuse "SHA-512 digest mismatch on $sv_file" 8
+}
+
+while IFS=' ' read -r rel bytes sha3 sha512; do
+    if [ "$EXP_MODE" = "file" ]; then
+        stream_verify_one "$TARGET" "$bytes" "$sha3" "$sha512"
+    else
+        stream_verify_one "$TARGET/$rel" "$bytes" "$sha3" "$sha512"
+    fi
+done < "$TMP/entries.txt"
 
 SERIAL=""
-[ -f "$DIR/SERIAL" ] && SERIAL=" serial=$(tr -cd '0-9' < "$DIR/SERIAL")"
-echo "wf-verify: OK $DIR files=$(wc -l < "$TMP/listed")$SERIAL"
+if [ "$EXP_MODE" = "dir" ] && [ -f "$TARGET/SERIAL" ]; then
+    SERIAL=" serial=$(tr -cd '0-9' < "$TARGET/SERIAL")"
+fi
+echo "wf-verify: OK $TARGET role=$ROLE policy=$POLICY files=$(wc -l < "$TMP/listed.txt" | tr -d '[:space:]')$SERIAL"

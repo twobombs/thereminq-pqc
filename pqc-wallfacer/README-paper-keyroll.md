@@ -4,6 +4,7 @@ Prints a post-quantum key as numbered QR frames on A4 and rebuilds the byte-iden
 
 - **Static public keys**: the Classic McEliece 460896 static key (`pub/pqpk`, 524,160 bytes) never crosses IP or the radio link; the radio only carries 188-byte Rosenpass ciphertexts and fixed-size envelopes inside the 500-byte payload.
 - **PQC private keys (radio-network alternative)**: when the radio network is unavailable, denied, or disallowed for private key material, a node's PQC private key (`pqsk`, ML-DSA-87, ML-KEM-768/1024, SLH-DSA-SHA2-256s, or OpenSSL PKCS#8 PEM) can be relayed physically on **2 A4 sheets** using `--allow-secret --seal` (passphrase-encrypted with `scrypt` + `AES-256-GCM`) and verified on gateway startup (`WF_KEY_RELAY=paper-qr`).
+- **Dual-family ceremony & public-key provisioning (Rev 2)**: `ceremony` records `SHA3-256` fingerprints for both 10-year cold roots (`Cold Root A: SLH-DSA-SHA2-256s` and `Cold Root B: ML-DSA-87`) and embeds scannable `WFK1` QR frames for both artifact-signing public keys (`artifact-slh.pub.pem` + `artifact-mldsa.pub.pem`) on numbered A4 QR sheets.
 
 ## Install
 
@@ -18,8 +19,10 @@ Prints a post-quantum key as numbered QR frames on A4 and rebuilds the byte-iden
 | Task | Command |
 | --- | --- |
 | Print Rosenpass static public key | `./wallfacer_paper_keyroll.py encode pub/pqpk -o keyroll.pdf --node wf-node-01` |
+| Dual-family root & artifact ceremony sheet | `./wallfacer_paper_keyroll.py ceremony --slh-root root-slh.crt --mldsa-root root-mldsa.crt --slh-pub artifact-slh.pub.pem --mldsa-pub artifact-mldsa.pub.pem -o ceremony.pdf --log ceremony.json` |
+| Decode individual public key from ceremony sheet | `./wallfacer_paper_keyroll.py decode ceremony.pdf --kid <KID8> -o artifact-slh.pub.pem --expect <SHA3-256>` |
 | Relay PQC private key (sealed, recommended) | `./wallfacer_paper_keyroll.py encode secret/rosenpass/pqsk -o pqsk-sealed.pdf --node wf-node-01 --allow-secret --seal` |
-| Relay PKI ML-DSA-87 private key (sealed) | `./wallfacer_paper_keyroll.py encode pki/keys/overlay.key -o overlay-key.pdf --allow-secret --seal --passphrase-file seal.pass` |
+| Relay PKI SLH-DSA / ML-DSA private key (sealed) | `./wallfacer_paper_keyroll.py encode pki/keys/overlay-slh.key -o overlay-slh.pdf --allow-secret --seal --passphrase-file seal.pass` |
 | Rebuild PQC private key + gateway checksum | `./wallfacer_paper_keyroll.py decode scans/*.png -o runtime/secret/rosenpass/pqsk --expect <KEY-SHA3-256> --write-checksum` |
 | Dry-run verify scans (without writing key) | `./wallfacer_paper_keyroll.py verify scans/*.png --expect <KEY-SHA3-256>` (add `--no-unseal` to check framing only) |
 | New envelope PSK | `./wallfacer_paper_keyroll.py psk -o envelope.psk` |

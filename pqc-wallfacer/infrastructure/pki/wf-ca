@@ -1,56 +1,108 @@
 #!/bin/sh
-# wf-ca — private PQC PKI on OpenSSL 3.5 (PKI-02..PKI-09).
+# wf-ca — Wallfacer private PQC PKI on OpenSSL 3.5 (PKI-02..PKI-09, Rev 2 Layer 2 & Phase 3).
+#
+# Rev 2 Cryptographic Hardening:
+#   - Enforces SLH-DSA-SHA2-256s (FIPS 205, hash-only) as the sole enclave cold trust root (10y).
+#   - Issues a pure SLH-DSA-SHA2-256s Enclave Intermediate CA (3y) for internal certs & signers.
+#   - Supports cross-signing the Web Edge ML-DSA-87/65 Intermediate CSR under Cold Root A
+#     (web-mldsa-int-by-slh.crt.pem) with critical DNS nameConstraints.
+#   - Bumps internal KEM key generation tier from ML-KEM-768 (k=3) to ML-KEM-1024 (k=4).
+#   - Generates dual-family artifact/overlay signing keys (SLH-DSA-SHA2-256s + ML-DSA-87).
+#   - Strips ambient OPENSSL_CONF / OPENSSL_MODULES, pins '-provider default', and never passes
+#     external digest flags (-sha256/-sha512) to Pure SLH-DSA or ML-DSA operations.
 #
 # Layout under /pki (override with WF_PKI):
-#   root/      root.key root.crt              offline ML-DSA-87 root
-#   root-slh/  root.key root.crt              optional SLH-DSA-SHA2-256s hedge root (PKI-09)
-#   tls/       int.key int.crt ca.cnf ...     issuing intermediate for mTLS leaves
-#   keys/      <name>.key <name>.pub.pem      raw signing keys (artifact, overlay)
+#   root/        root.key root.crt              offline SLH-DSA-SHA2-256s Cold Root A (10y)
+#   root-mldsa/  root.key root.crt              optional ML-DSA-87 Bridge Root B (10y)
+#   tls/         int.key int.crt ca.cnf ...     pure SLH-DSA-SHA2-256s Enclave Int CA (3y)
+#   web/         web-mldsa-int-by-*.crt.pem     cross-certified web intermediate certificates
+#   keys/        <name>-slh.key/.pub.pem        dual-family raw signing keys & ML-KEM-1024 keys
+#                <name>-mldsa.key/.pub.pem
 
 set -eu
 umask 077
 
 PKI=${WF_PKI:-/pki}
-LEAF_MAX_DAYS=30
+ROOT_DAYS=${WF_ROOT_DAYS:-3650}
+INT_DAYS=${WF_INT_DAYS:-1095}
+WEB_INT_DAYS=${WF_WEB_INT_DAYS:-730}
+LEAF_MAX_DAYS=${WF_LEAF_MAX_DAYS:-30}
 
 die() { echo "wf-ca: $*" >&2; exit 1; }
 
-is_mldsa87() {   # $1 = file, $2 = -pubin|-in|-req
-    case "$2" in
-        -req) openssl req -in "$1" -noout -text 2>/dev/null | grep -q 'ML-DSA-87' ;;
-        -pubin) openssl pkey -pubin -in "$1" -noout -text 2>/dev/null | head -n 1 | grep -q 'ML-DSA-87' ;;
-        *) openssl pkey -in "$1" -noout -text 2>/dev/null | head -n 1 | grep -q 'ML-DSA-87' ;;
-    esac
+ossl() {
+    env -u OPENSSL_CONF -u OPENSSL_MODULES openssl "$@"
 }
 
-rand_serial() { echo "0x$(openssl rand -hex 16)"; }
+need_openssl_35() {
+    v=$(ossl version | awk '{print $2}')
+    major=${v%%.*}; rest=${v#*.}; minor=${rest%%.*}
+    { [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 5 ]; }; } \
+        || die "OpenSSL $v found, 3.5 or newer required"
+}
 
-cmd_init_root() {   # CN
+key_hdr() {   # $1 = file, $2 = -in|-pubin
+    if [ "${2:-}" = "-pubin" ]; then
+        ossl pkey -provider default -pubin -in "$1" -noout -text 2>/dev/null | head -n 1 || true
+    else
+        ossl pkey -provider default -in "$1" -noout -text 2>/dev/null | head -n 1 || true
+    fi
+}
+
+csr_alg() {   # $1 = csr
+    ossl req -provider default -in "$1" -noout -text 2>/dev/null \
+        | sed -n 's/^ *Public Key Algorithm: *//p' | head -n 1
+}
+
+csr_first_dns() {   # $1 = csr
+    ossl req -provider default -in "$1" -noout -text 2>/dev/null \
+        | awk '/X509v3 Subject Alternative Name/{getline; print; exit}' \
+        | tr ',' '\n' | sed -n 's/^ *DNS://p' | head -n 1
+}
+
+rand_serial() { echo "0x$(ossl rand -provider default -hex 16)"; }
+
+print_fp() {   # $1 = file
+    fp=$(env -u OPENSSL_CONF -u OPENSSL_MODULES openssl dgst -sha3-256 -r "$1" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')
+    printf '%s' "$fp"
+}
+
+cmd_init_root() {   # CN — Sole Enclave Cold Root A (SLH-DSA-SHA2-256s, 10y)
     cn=${1:?CN required}
-    d="$PKI/root"; [ -e "$d/root.key" ] && die "root already exists in $d"
+    need_openssl_35
+    d="$PKI/root"; [ -e "$d/root.key" ] && die "SLH-DSA cold root already exists in $d"
     mkdir -p "$d"
-    openssl genpkey -algorithm ML-DSA-87 -out "$d/root.key"
-    openssl req -x509 -new -key "$d/root.key" -subj "/CN=$cn" -days 7300 \
+    ossl genpkey -provider default -algorithm SLH-DSA-SHA2-256s -out "$d/root.key"
+    [ "$(key_hdr "$d/root.key" -in)" = "SLH-DSA-SHA2-256s Private-Key:" ] \
+        || die "generated cold root key is not SLH-DSA-SHA2-256s"
+    ossl req -provider default -x509 -new -key "$d/root.key" -subj "/CN=$cn" -days "$ROOT_DAYS" \
         -set_serial "$(rand_serial)" \
         -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
         -addext "keyUsage=critical,keyCertSign,cRLSign" \
         -addext "subjectKeyIdentifier=hash" \
         -out "$d/root.crt"
-    echo "wf-ca: root created: $d/root.crt (move root.key to offline storage after issuing intermediates)"
+    chmod 0400 "$d/root.key"; chmod 0644 "$d/root.crt"
+    echo "wf-ca: Cold Root A (SLH-DSA-SHA2-256s, ${ROOT_DAYS}d) created: $d/root.crt"
+    echo "  SHA3-256: $(print_fp "$d/root.crt")"
 }
 
-cmd_init_root_slh() {   # CN
+cmd_init_bridge_root() {   # CN — Optional ML-DSA-87 Bridge Cold Root B (10y, Chromium 156 bridge)
     cn=${1:?CN required}
-    d="$PKI/root-slh"; [ -e "$d/root.key" ] && die "SLH-DSA root already exists in $d"
+    need_openssl_35
+    d="$PKI/root-mldsa"; [ -e "$d/root.key" ] && die "ML-DSA-87 bridge root already exists in $d"
     mkdir -p "$d"
-    openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$d/root.key"
-    openssl req -x509 -new -key "$d/root.key" -subj "/CN=$cn" -days 7300 \
+    ossl genpkey -provider default -algorithm ML-DSA-87 -out "$d/root.key"
+    [ "$(key_hdr "$d/root.key" -in)" = "ML-DSA-87 Private-Key:" ] \
+        || die "generated bridge root key is not ML-DSA-87"
+    ossl req -provider default -x509 -new -key "$d/root.key" -subj "/CN=$cn" -days "$ROOT_DAYS" \
         -set_serial "$(rand_serial)" \
         -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
         -addext "keyUsage=critical,keyCertSign,cRLSign" \
         -addext "subjectKeyIdentifier=hash" \
         -out "$d/root.crt"
-    echo "wf-ca: SLH-DSA hedge root created: $d/root.crt"
+    chmod 0400 "$d/root.key"; chmod 0644 "$d/root.crt"
+    echo "wf-ca: Bridge Root B (ML-DSA-87, ${ROOT_DAYS}d) created: $d/root.crt"
+    echo "  SHA3-256: $(print_fp "$d/root.crt")"
 }
 
 write_ca_cnf() {
@@ -86,98 +138,226 @@ authorityKeyIdentifier = keyid
 EOF
 }
 
-cmd_init_tls() {   # CN
+cmd_init_tls() {   # CN — Pure SLH-DSA-SHA2-256s Enclave Intermediate CA (3y)
     cn=${1:?CN required}
-    [ -f "$PKI/root/root.key" ] || die "needs $PKI/root/root.key (run on the offline root host)"
-    d="$PKI/tls"; [ -e "$d/int.key" ] && die "TLS intermediate already exists"
+    need_openssl_35
+    [ -f "$PKI/root/root.key" ] && [ -f "$PKI/root/root.crt" ] \
+        || die "needs SLH-DSA Cold Root A in $PKI/root/ (run init-root on offline root host)"
+    [ "$(key_hdr "$PKI/root/root.key" -in)" = "SLH-DSA-SHA2-256s Private-Key:" ] \
+        || die "enclave cold root $PKI/root/root.key MUST be SLH-DSA-SHA2-256s (Rev 2 Layer 2)"
+    d="$PKI/tls"; [ -e "$d/int.key" ] && die "Enclave intermediate already exists in $d"
     mkdir -p "$d/certs"
     : > "$d/index.txt"
-    openssl rand -hex 16 > "$d/serial"
+    ossl rand -provider default -hex 16 > "$d/serial"
     echo 1000 > "$d/crlnumber"
-    openssl genpkey -algorithm ML-DSA-87 -out "$d/int.key"
-    openssl req -new -key "$d/int.key" -subj "/CN=$cn" -out "$d/int.csr"
+    ossl genpkey -provider default -algorithm SLH-DSA-SHA2-256s -out "$d/int.key"
+    ossl req -provider default -new -key "$d/int.key" -subj "/CN=$cn" -out "$d/int.csr"
     ext=$(mktemp)
+    trap 'rm -f "$ext"' EXIT INT TERM
     cat > "$ext" <<'EOF'
 basicConstraints=critical,CA:TRUE,pathlen:0
 keyUsage=critical,keyCertSign,cRLSign
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid
 EOF
-    openssl x509 -req -in "$d/int.csr" -CA "$PKI/root/root.crt" -CAkey "$PKI/root/root.key" \
-        -set_serial "$(rand_serial)" -days 365 -extfile "$ext" -out "$d/int.crt"
+    ossl x509 -provider default -req -in "$d/int.csr" \
+        -CA "$PKI/root/root.crt" -CAkey "$PKI/root/root.key" \
+        -set_serial "$(rand_serial)" -days "$INT_DAYS" -extfile "$ext" -out "$d/int.crt"
     rm -f "$ext" "$d/int.csr"
+    trap - EXIT INT TERM
+    ossl verify -provider default -x509_strict -CAfile "$PKI/root/root.crt" "$d/int.crt" >/dev/null \
+        || die "Enclave SLH-DSA intermediate failed x509_strict verification"
     cat "$d/int.crt" "$PKI/root/root.crt" > "$d/chain.pem"
+    chmod 0600 "$d/int.key"; chmod 0644 "$d/int.crt" "$d/chain.pem"
     write_ca_cnf
-    echo "wf-ca: TLS intermediate created: $d/int.crt (chain: $d/chain.pem)"
+    echo "wf-ca: Enclave Int CA (SLH-DSA-SHA2-256s, ${INT_DAYS}d) created: $d/int.crt"
+}
+
+cmd_cross_sign_web_int() {   # <web-int.csr> <out-dir-or-cert> --permit-dns a.com,b.org [--days N]
+    csr=""; out=""; permit=""; days=$WEB_INT_DAYS
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --permit-dns) permit=${2:?}; shift 2 ;;
+            --days) days=${2:?}; shift 2 ;;
+            -*) die "unknown option $1" ;;
+            *) if [ -z "$csr" ]; then csr=$1; elif [ -z "$out" ]; then out=$1; else die "unexpected argument $1"; fi; shift ;;
+        esac
+    done
+    [ -n "$csr" ] && [ -n "$out" ] && [ -n "$permit" ] \
+        || die "usage: wf-ca cross-sign-web-int <web-int.csr> <out-dir|out.crt> --permit-dns example.com[,example.org] [--days N]"
+    need_openssl_35
+    [ -f "$PKI/root/root.key" ] && [ -f "$PKI/root/root.crt" ] \
+        || die "needs SLH-DSA Cold Root A in $PKI/root/"
+    [ "$(key_hdr "$PKI/root/root.key" -in)" = "SLH-DSA-SHA2-256s Private-Key:" ] \
+        || die "$PKI/root/root.key is not SLH-DSA-SHA2-256s"
+    ossl req -provider default -in "$csr" -verify -noout >/dev/null 2>&1 || die "CSR self-signature invalid"
+    alg=$(csr_alg "$csr")
+    case "$alg" in
+        ML-DSA-87|ML-DSA-65) ;;
+        ML-DSA-44) die "Web intermediate CSR uses ML-DSA-44, prohibited by CIRG 2026 rank policy" ;;
+        *) die "Web intermediate CSR must be ML-DSA-87 (preferred) or ML-DSA-65 (got '${alg:-unknown}')" ;;
+    esac
+
+    nc=""
+    for n in $(printf '%s' "$permit" | tr ',' ' '); do
+        printf '%s' "$n" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || die "bad --permit-dns entry '$n'"
+        nc="${nc:+$nc,}permitted;DNS:$n"
+    done
+    ext=$(mktemp)
+    trap 'rm -f "$ext"' EXIT INT TERM
+    cat > "$ext" <<EOF
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+nameConstraints=critical,$nc
+EOF
+    if [ -d "$out" ] || [ "${out%.pem}" = "$out" ] && [ "${out%.crt}" = "$out" ]; then
+        mkdir -p "$out"
+        slh_out="$out/web-mldsa-int-by-slh.crt.pem"
+        mld_out="$out/web-mldsa-int-by-mldsa.crt.pem"
+    else
+        mkdir -p "$(dirname -- "$out")"
+        slh_out="$out"
+        mld_out=""
+    fi
+
+    ossl x509 -provider default -req -in "$csr" \
+        -CA "$PKI/root/root.crt" -CAkey "$PKI/root/root.key" \
+        -set_serial "$(rand_serial)" -days "$days" -extfile "$ext" -out "$slh_out"
+    chmod 0644 "$slh_out"
+    ossl verify -provider default -x509_strict -CAfile "$PKI/root/root.crt" "$slh_out" >/dev/null \
+        || die "Cross-Cert 1 ($slh_out) failed x509_strict verification against SLH-DSA Cold Root A"
+    echo "wf-ca: Cross-Cert 1 issued: $slh_out ($alg signed by SLH-DSA-SHA2-256s, nameConstraints=$permit)"
+
+    if [ -n "$mld_out" ] && [ -f "$PKI/root-mldsa/root.key" ] && [ -f "$PKI/root-mldsa/root.crt" ]; then
+        ossl x509 -provider default -req -in "$csr" \
+            -CA "$PKI/root-mldsa/root.crt" -CAkey "$PKI/root-mldsa/root.key" \
+            -set_serial "$(rand_serial)" -days "$days" -extfile "$ext" -out "$mld_out"
+        chmod 0644 "$mld_out"
+        ossl verify -provider default -x509_strict -CAfile "$PKI/root-mldsa/root.crt" "$mld_out" >/dev/null \
+            || die "Cross-Cert 2 ($mld_out) failed x509_strict verification against ML-DSA-87 Bridge Root B"
+        echo "wf-ca: Cross-Cert 2 issued: $mld_out ($alg signed by ML-DSA-87, nameConstraints=$permit)"
+    fi
+    rm -f "$ext"
+    trap - EXIT INT TERM
 }
 
 cmd_sign_csr() {   # csr out.crt [days]
     csr=${1:?CSR required}; out=${2:?output path required}; days=${3:-$LEAF_MAX_DAYS}
-    [ "$days" -le "$LEAF_MAX_DAYS" ] || die "leaf lifetime capped at $LEAF_MAX_DAYS days (PKI-07)"
-    [ -f "$PKI/tls/ca.cnf" ] || die "no TLS intermediate; run init-tls first"
-    openssl req -in "$csr" -verify -noout >/dev/null 2>&1 || die "CSR self-signature invalid"
-    is_mldsa87 "$csr" -req || die "CSR key is not ML-DSA-87"
-    openssl ca -batch -config "$PKI/tls/ca.cnf" -days "$days" -in "$csr" -out "$out" -notext
-    openssl verify -CAfile "$PKI/root/root.crt" -untrusted "$PKI/tls/int.crt" "$out" >/dev/null \
-        || die "issued certificate does not verify against the chain"
-    echo "wf-ca: issued $out (valid $days days)"
+    need_openssl_35
+    [ "$days" -ge 1 ] && [ "$days" -le "$LEAF_MAX_DAYS" ] || die "leaf lifetime capped at 1..$LEAF_MAX_DAYS days (PKI-07)"
+    [ -f "$PKI/tls/ca.cnf" ] || die "no Enclave intermediate; run init-tls first"
+    ossl req -provider default -in "$csr" -verify -noout >/dev/null 2>&1 || die "CSR self-signature invalid"
+    alg=$(csr_alg "$csr")
+    case "$alg" in
+        SLH-DSA-SHA2-256s|ML-DSA-87) ;;
+        *) die "CSR key must be SLH-DSA-SHA2-256s or ML-DSA-87 (got '${alg:-unknown}'; low-rank and classical keys refused)" ;;
+    esac
+    first_dns=$(csr_first_dns "$csr")
+    ossl ca -provider default -batch -config "$PKI/tls/ca.cnf" -days "$days" -in "$csr" -out "$out" -notext
+    if [ -n "$first_dns" ]; then
+        ossl verify -provider default -x509_strict -verify_hostname "$first_dns" \
+            -CAfile "$PKI/root/root.crt" -untrusted "$PKI/tls/int.crt" "$out" >/dev/null \
+            || die "issued certificate failed x509_strict + hostname verification against SLH-DSA Cold Root A"
+    else
+        ossl verify -provider default -x509_strict \
+            -CAfile "$PKI/root/root.crt" -untrusted "$PKI/tls/int.crt" "$out" >/dev/null \
+            || die "issued certificate failed x509_strict verification against SLH-DSA Cold Root A"
+    fi
+    echo "wf-ca: issued $out ($alg, valid $days days)"
 }
 
 cmd_revoke() {   # crt
     crt=${1:?certificate required}
-    openssl ca -config "$PKI/tls/ca.cnf" -revoke "$crt"
+    need_openssl_35
+    ossl ca -provider default -config "$PKI/tls/ca.cnf" -revoke "$crt"
     cmd_crl
 }
 
 cmd_crl() {
-    openssl ca -config "$PKI/tls/ca.cnf" -gencrl -out "$PKI/tls/crl.pem"
+    need_openssl_35
+    ossl ca -provider default -config "$PKI/tls/ca.cnf" -gencrl -out "$PKI/tls/crl.pem"
     echo "wf-ca: CRL written to $PKI/tls/crl.pem — publish it to every mTLS endpoint (PKI-08)"
 }
 
-cmd_signing_key() {   # name
+cmd_signing_key() {   # name -> dual-family <name>-slh.key/.pub.pem + <name>-mldsa.key/.pub.pem
     name=${1:?name required}
+    need_openssl_35
     case "$name" in *[!A-Za-z0-9._-]*) die "name may only contain A-Z a-z 0-9 . _ -";; esac
     d="$PKI/keys"; mkdir -p "$d"
-    [ -e "$d/$name.key" ] && die "$d/$name.key already exists"
-    openssl genpkey -algorithm ML-DSA-87 -out "$d/$name.key"
-    openssl pkey -in "$d/$name.key" -pubout -out "$d/$name.pub.pem"
-    is_mldsa87 "$d/$name.pub.pem" -pubin || die "generated key is not ML-DSA-87"
-    echo "wf-ca: signing key $d/$name.key (public: $d/$name.pub.pem, SHA-384 $(openssl dgst -sha384 -r "$d/$name.pub.pem" | cut -c1-24)...)"
+    slh_k="$d/${name}-slh.key"; slh_p="$d/${name}-slh.pub.pem"
+    mld_k="$d/${name}-mldsa.key"; mld_p="$d/${name}-mldsa.pub.pem"
+    [ -e "$slh_k" ] || [ -e "$mld_k" ] && die "dual signing keys for '$name' already exist in $d"
+
+    ossl genpkey -provider default -algorithm SLH-DSA-SHA2-256s -out "$slh_k"
+    ossl pkey -provider default -in "$slh_k" -pubout -out "$slh_p"
+    [ "$(key_hdr "$slh_p" -pubin)" = "SLH-DSA-SHA2-256s Public-Key:" ] \
+        || die "generated SLH key is not SLH-DSA-SHA2-256s"
+
+    ossl genpkey -provider default -algorithm ML-DSA-87 -out "$mld_k"
+    ossl pkey -provider default -in "$mld_k" -pubout -out "$mld_p"
+    [ "$(key_hdr "$mld_p" -pubin)" = "ML-DSA-87 Public-Key:" ] \
+        || die "generated ML-DSA key is not ML-DSA-87"
+
+    chmod 0600 "$slh_k" "$mld_k"; chmod 0644 "$slh_p" "$mld_p"
+    echo "wf-ca: dual-family signing keys created for '$name':"
+    echo "  SLH-DSA-SHA2-256s: $slh_k -> $slh_p (SHA3-256 $(print_fp "$slh_p"))"
+    echo "  ML-DSA-87:         $mld_k -> $mld_p (SHA3-256 $(print_fp "$mld_p"))"
+}
+
+cmd_kem_key() {   # name -> internal ML-KEM-1024 (k=4) keypair
+    name=${1:?name required}
+    need_openssl_35
+    case "$name" in *[!A-Za-z0-9._-]*) die "name may only contain A-Z a-z 0-9 . _ -";; esac
+    d="$PKI/keys"; mkdir -p "$d"
+    k="$d/${name}-mlkem1024.key"; p="$d/${name}-mlkem1024.pub.pem"
+    [ -e "$k" ] && die "$k already exists"
+    ossl genpkey -provider default -algorithm ML-KEM-1024 -out "$k"
+    ossl pkey -provider default -in "$k" -pubout -out "$p"
+    [ "$(key_hdr "$p" -pubin)" = "ML-KEM-1024 Public-Key:" ] \
+        || die "generated KEM key is not ML-KEM-1024"
+    chmod 0600 "$k"; chmod 0644 "$p"
+    echo "wf-ca: internal ML-KEM-1024 (k=4) key created: $k -> $p (SHA3-256 $(print_fp "$p"))"
 }
 
 cmd_fingerprint() {   # file
     f=${1:?file required}
     [ -f "$f" ] || die "file not found: $f"
-    fp=$(openssl dgst -sha3-256 -r "$f" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')
+    fp=$(print_fp "$f")
     echo "wf-ca: SHA3-256 $f"
     echo "  $fp"
 }
 
 cmd_help() {
     cat <<'EOF'
-wf-ca — Wallfacer private PQC PKI (OpenSSL 3.5, ML-DSA-87)
+wf-ca — Wallfacer private PQC PKI (OpenSSL 3.5, Rev 2 Dual-Family Hardening)
 
-  init-root <CN>               offline ML-DSA-87 root, 20 years            PKI-02
-  init-root-slh <CN>           SLH-DSA-SHA2-256s hedge root                PKI-09
-  init-tls <CN>                ML-DSA-87 issuing intermediate, 1 year      PKI-03
-  sign-csr <csr> <out> [days]  mTLS leaf from a node-generated CSR, <=30 d PKI-04, PKI-07, MSH-04
-  revoke <crt>                 revoke and regenerate the CRL               PKI-08
-  crl                          regenerate the CRL                           PKI-08
-  signing-key <name>           raw ML-DSA-87 key, e.g. artifact, overlay  PRV-01, MSH-05
-  fingerprint <file>           print SHA3-256 for out-of-band paper QR check
+  init-root <CN>                                    offline SLH-DSA-SHA2-256s Cold Root A (10y)   PKI-02, PKI-09
+  init-bridge-root <CN>                             offline ML-DSA-87 Bridge Root B (10y)         Rev 2 Phase 3
+  init-tls <CN>                                     pure SLH-DSA-SHA2-256s Enclave Int CA (3y)    PKI-03
+  cross-sign-web-int <csr> <out> --permit-dns <d>   cross-sign Web ML-DSA Int CA under SLH Root   Rev 2 Rec 2
+  sign-csr <csr> <out> [days]                       enclave leaf (SLH-DSA-SHA2-256s/ML-DSA-87)    PKI-04, PKI-07
+  revoke <crt> | crl                                revoke leaf and regenerate CRL                PKI-08
+  signing-key <name>                                dual SLH-DSA-SHA2-256s + ML-DSA-87 keys       PRV-01, Rev 2
+  kem-key <name>                                    internal ML-KEM-1024 (k=4) keypair            Rev 2 Layer 2
+  fingerprint <file>                                print SHA3-256 for wf-keyroll paper QR check
 EOF
 }
 
 sub=${1:-help}; [ "$#" -gt 0 ] && shift
 case "$sub" in
-    init-root)     cmd_init_root "$@" ;;
-    init-root-slh) cmd_init_root_slh "$@" ;;
-    init-tls)      cmd_init_tls "$@" ;;
-    sign-csr)      cmd_sign_csr "$@" ;;
-    revoke)        cmd_revoke "$@" ;;
-    crl)           cmd_crl ;;
-    signing-key)   cmd_signing_key "$@" ;;
-    fingerprint)   cmd_fingerprint "$@" ;;
-    help|-h|--help) cmd_help ;;
+    init-root|init-root-slh)         cmd_init_root "$@" ;;
+    init-bridge-root)                cmd_init_bridge_root "$@" ;;
+    init-tls|init-enclave-ca)        cmd_init_tls "$@" ;;
+    cross-sign-web-int)              cmd_cross_sign_web_int "$@" ;;
+    sign-csr)                        cmd_sign_csr "$@" ;;
+    revoke)                          cmd_revoke "$@" ;;
+    crl)                             cmd_crl ;;
+    signing-key)                     cmd_signing_key "$@" ;;
+    kem-key)                         cmd_kem_key "$@" ;;
+    fingerprint)                     cmd_fingerprint "$@" ;;
+    help|-h|--help)                  cmd_help ;;
     *) cmd_help >&2; exit 2 ;;
 esac

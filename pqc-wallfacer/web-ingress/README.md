@@ -11,15 +11,15 @@ Companion to the [Wallfacer enclave](../infrastructure/README.md): same OpenSSL 
 
 | Path | Purpose |
 | --- | --- |
-| [`bin/pqc-eval`](bin/pqc-eval) | Probe live endpoints: hybrid key exchange, which chain which client gets, readiness level L0..L3 |
-| [`bin/pqc-ca`](bin/pqc-ca) | Private ML-DSA PKI: offline root, name-constrained intermediate, CSR signing, CRL, trust bundle |
+| [`bin/pqc-eval`](bin/pqc-eval) | Probe live endpoints: hybrid key exchange, chain selection, readiness & diversity (`L3 [LATTICE-ONLY]` vs `L3 [MULTI-FAMILY]`), and `[LOW-RANK-WARN]` rank checks |
+| [`bin/pqc-ca`](bin/pqc-ca) | Cross-certified dual-root PQC PKI (`SLH-DSA-SHA2-256s` Cold Root A + `ML-DSA-87` Bridge Root B), critical `nameConstraints`, short-lived (`<=30d`) `ML-DSA-87` leaves (`ML-DSA-44` prohibited), dual `SHA3-256` fingerprints |
 | [`bin/pqc-webconf`](bin/pqc-webconf) | nginx / Apache host configs: inventory, migrate (dry run, apply, auto-restore), remove, rollback |
 | [`bin/pqc-k8s`](bin/pqc-k8s) | Kubernetes: controller and Ingress inventory, site plan, secrets, sites volume patch |
 | [`docker/nginx`](docker/nginx/Dockerfile), [`docker/apache`](docker/apache/Dockerfile) | Dual-stack TLS edge images (`pqc-web/edge-nginx`, `pqc-web/edge-apache`) |
 | [`docker/tools`](docker/tools/Dockerfile) | OpenSSL 3.5 toolbox (`pqc-web/tools`) for hosts whose OpenSSL is older |
 | [`k8s/`](k8s/base/kustomization.yaml) | Kustomize base (edge Deployment, dual-stack LoadBalancer, PDB, NetworkPolicy) and overlays |
-| [`profiles/profiles.env`](profiles/profiles.env) | The three server TLS profiles, shared by every tool and image |
-| [`profiles/client-pqc-strict.cnf`](profiles/client-pqc-strict.cnf) | OpenSSL client profile that requires ML-DSA authentication |
+| [`profiles/profiles.env`](profiles/profiles.env) | Server TLS profiles (`mldsa87:mldsa65`, `X25519MLKEM768` live on public edges, staged `FrodoKEM-1344` group list) |
+| [`profiles/client-pqc-strict.cnf`](profiles/client-pqc-strict.cnf) | OpenSSL 3.5 strict client profile (`mldsa87:mldsa65`, compatible with both ML-DSA and SLH-DSA root anchors) |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Runbook: order of work, gates, rollback |
 | [`docs/KUBERNETES.md`](docs/KUBERNETES.md) | Edge in front of an ingress controller or Gateway |
 | [`docs/CLIENTS.md`](docs/CLIENTS.md) | Root distribution, client support, downgrade exposure |
@@ -28,16 +28,16 @@ Companion to the [Wallfacer enclave](../infrastructure/README.md): same OpenSSL 
 
 ## Model
 
-One TLS listener carries two certificate chains. OpenSSL picks the chain from the signature algorithms the client offers, after the server's preference order.
+One TLS listener carries two certificate chains. OpenSSL picks the chain from the signature algorithms the client offers, after the server's preference order. A single name-constrained Web Edge Intermediate CA (`ML-DSA-87`, or `ML-DSA-65` on MTU-bound paths) is cross-certified under **two independent 10-year offline cold roots**:
 
-| Part | Classical half | Post-quantum half |
+| Part | Classical half | Post-quantum half (Rev 2 Dual-Family) |
 | --- | --- | --- |
 | Key exchange | X25519, P-256, P-384 | X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024 (hybrid) |
-| Server certificate | Existing RSA / ECDSA chain (ACME, cert-manager, commercial CA) | ML-DSA-65 leaf, ML-DSA-87 intermediate, from `pqc-ca` |
-| Trust anchor | Public WebPKI roots (presumed forgeable) | Private ML-DSA-87 root, distributed to clients |
-| Clients served | Browsers without the root, every client without ML-DSA support | OpenSSL 3.5+, Go 1.27+, Chromium 156 with the root via policy, other clients with ML-DSA and the root |
+| Server certificate | Existing RSA / ECDSA chain (ACME, cert-manager, commercial CA) | Short-lived (`14–30d`) `ML-DSA-87` ($k=8$) leaf (`ML-DSA-65` if MTU-bound; `ML-DSA-44` prohibited), cross-certified `ML-DSA-87` intermediate (`web-mldsa-int-by-mldsa.crt.pem` + `web-mldsa-int-by-slh.crt.pem`) |
+| Trust anchors | Public WebPKI roots (presumed forgeable) | **Cold Root A**: `SLH-DSA-SHA2-256s` (hash-only anchor for strict OpenSSL 3.5 clients) + **Cold Root B**: `ML-DSA-87` (browser bridge for Chromium 156) |
+| Clients served | Browsers without the root, every client without ML-DSA support | OpenSSL 3.5+ (via SLH-DSA Cold Root A or ML-DSA Root B), Go 1.27+, Chromium 156 with the root via policy |
 
-Hybrid key exchange alone protects recorded traffic against later decryption. Authentication is only post-quantum for clients that verify the ML-DSA chain and do not also accept classical roots for the same name (see [CLIENTS.md](docs/CLIENTS.md#downgrade-exposure)).
+Hybrid key exchange alone protects recorded traffic against later decryption. Authentication is only post-quantum for clients that verify the PQC chain and do not also accept classical roots for the same name (see [CLIENTS.md](docs/CLIENTS.md#downgrade-exposure)).
 
 ## Profiles
 
@@ -49,14 +49,16 @@ Hybrid key exchange alone protects recorded traffic against later decryption. Au
 
 In `compat`, a client gets the ML-DSA chain only when it offers ML-DSA and nothing classical, as [`client-pqc-strict.cnf`](profiles/client-pqc-strict.cnf) does.
 
-## Readiness levels (`pqc-eval`)
+## Readiness, Diversity & Rank Levels (`pqc-eval`)
 
 | Level | Meaning |
 | --- | --- |
-| `L0 NO-PQC` | No hybrid key exchange accepted |
-| `L1 PQC-KEX` | Hybrid key exchange, no ML-DSA chain |
+| `L0 NO-PQC` | No hybrid / PQC key exchange accepted |
+| `L1 PQC-KEX` | Hybrid key exchange, no PQC certificate chain |
 | `L2 DUAL` | Hybrid key exchange, ML-DSA chain for PQC clients, classical chain for the rest |
-| `L3 PQC-ONLY` | ML-DSA chain only; classical authentication refused |
+| `L3 [LATTICE-ONLY]` | PQC-only endpoint relying on structured module lattices (`ML-KEM` + `ML-DSA`) without hash-based / non-module-lattice diversity |
+| `L3 [MULTI-FAMILY]` | PQC-only endpoint verified across ≥ 2 independent PQC families (e.g. cross-certified `SLH-DSA-SHA2-256s` Cold Root A or `FrodoKEM-1344` KEX) |
+| `[LOW-RANK-WARN]` | Appended whenever low-rank module-lattice primitives (`ML-KEM-512` $k=2$ or `ML-DSA-44` $k=4$) are accepted or served |
 
 OpenSSL 3.5 puts X25519MLKEM768 in its default groups, so a server reaches L1 by running on OpenSSL 3.5 unless its config pins classical groups (`ssl_ecdh_curve X25519:prime256v1`, `SSLOpenSSLConfCmd Curves ...`). `pqc-webconf inventory` flags those pins.
 
@@ -106,10 +108,10 @@ kubectl apply -k k8s/overlays/example
 
 | Suite | Checks | Covers | Result |
 | --- | --- | --- | --- |
-| `webconf-e2e.sh` (nginx + Apache host) | 54 | pqc-ca issuance, inventory, CSR emission, dry run, all 3 profiles on 4 nginx servers and 3 Apache vhosts verified by pqc-eval, certbot-style shared snippets, pinned classical groups, certificates inherited from `http{}` / main server, one-line and multi-line directives, continuation lines, skipped key-in-cert vhost, idempotent re-run, profile switch, remove, byte-exact rollback chain, auto-restore on failed config test | pass |
-| `edge-e2e.sh` (both edge images) | 33 | all 3 profiles, 2 SNI sites, read-only rootfs, no capabilities, uid 33, Host / X-Forwarded-* / TLS headers to upstream, 421 for unknown SNI, 301 on HTTP, strict client profile, ML-DSA certificate rotation without restart | pass |
-| `chromium-e2e.sh` (Chromium 156) | 18 | both edges x 3 profiles x root sets (classical, PQC, both) delivered by `CACertificates` policy; page load and negotiated group | pass |
-| `k8s-offline.sh` + `validate_k8s.py` | 8 + 25 | pqc-k8s against a stub kubectl, secret round trip, manifest structure, restricted Pod Security, dual-stack Service, sites patch merge | pass |
+| `webconf-e2e.sh` (nginx + Apache host) | 57 | Cross-certified dual-root `pqc-ca` issuance (`ML-DSA-87` leaves + `SLH-DSA-SHA2-256s` cross-chains), `ML-DSA-44` prohibition, `<=30d` leaf cap, `pqc-eval` `[LOW-RANK-WARN]` detection on `ML-DSA-44` + `ML-KEM-512`, inventory, CSR emission, dry run, all 3 profiles on 4 nginx servers and 3 Apache vhosts, certbot snippets, pinned classical groups, inherited certs, continuation lines, idempotent re-run, profile switch, remove, byte-exact rollback chain, auto-restore on failed config test | pass |
+| `edge-e2e.sh` (both edge images) | 36 | Independent `openssl verify -x509_strict -verify_hostname` against both `SLH-DSA-SHA2-256s` Cold Root A and `ML-DSA-87` Bridge Root B, `L3 [LATTICE-ONLY]` vs `L3 [MULTI-FAMILY]` grading, strict curl against `SLH-DSA` root bundle, all 3 profiles, 2 SNI sites, read-only rootfs, no capabilities, uid 33, headers, 421/301, ML-DSA-87 certificate rotation without restart | pass |
+| `chromium-e2e.sh` (Chromium 156) | 18 | Both edges x 3 profiles x root sets (classical, `ML-DSA-87` PQC, both) delivered by `CACertificates` policy with `ML-DSA-87` ($k=8$) leaves; page load and negotiated `X25519MLKEM768` group | pass |
+| `k8s-offline.sh` + `validate_k8s.py` | 8 + 25 | `pqc-k8s` against a stub `kubectl`, `ML-DSA-87` secret round trip, manifest structure, restricted Pod Security, dual-stack Service, sites patch merge | pass |
 | Live cluster | not run | kustomize build, LoadBalancer, NetworkPolicy, re-encrypt into a real controller | needs a cluster |
 | IPv6 listeners | not run | the test kernel has no IPv6; `[::]` listeners are parsed but were dropped from the fixtures | needs an IPv6 host |
 | Other browsers | not run | Firefox, Safari, Chrome on Windows / macOS / Android | manual |

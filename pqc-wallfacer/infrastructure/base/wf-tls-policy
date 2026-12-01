@@ -1,0 +1,64 @@
+#!/bin/sh
+# wf-tls-policy — fail-closed enclave-internal TLS KEX profile selector (Rev 2 Rec 3).
+#
+# Usage:
+#   eval "$(wf-tls-policy)"          export OPENSSL_CONF for the selected profile
+#   wf-tls-policy --check            validate current profile and exit 0/1
+#   wf-tls-policy --exec <cmd...>    validate, export OPENSSL_CONF, and exec <cmd...>
+#
+# Profiles (WF_TLS_KEX_PROFILE):
+#   mlkem1024     (default) Native OpenSSL 3.5 default provider, SecP384r1MLKEM1024 (k=4)
+#   frodokem1344  Provider-gated oqs-provider profile prioritizing FrodoKEM-1344 (unstructured LWE)
+#                 with HQC-256 secondary; requires WF_ENABLE_OQS_PROVIDER=1 and oqsprovider module.
+
+set -eu
+
+PROFILE=${WF_TLS_KEX_PROFILE:-mlkem1024}
+ENABLE_OQS=${WF_ENABLE_OQS_PROVIDER:-0}
+DEFAULT_CNF=/etc/ssl/openssl-wallfacer.cnf
+FRODO_CNF=/etc/ssl/openssl-wallfacer-frodokem.cnf
+
+die() {
+    echo "wf-tls-policy: REFUSED: $*" >&2
+    exit 1
+}
+
+select_conf() {
+    case "$PROFILE" in
+        mlkem1024)
+            [ -f "$DEFAULT_CNF" ] || die "missing $DEFAULT_CNF"
+            printf '%s\n' "$DEFAULT_CNF"
+            ;;
+        frodokem1344)
+            [ "$ENABLE_OQS" = "1" ] || die "frodokem1344 requires WF_ENABLE_OQS_PROVIDER=1"
+            [ -f "$FRODO_CNF" ] || die "missing $FRODO_CNF"
+            OPENSSL_CONF="$FRODO_CNF" openssl list -providers 2>/dev/null | grep -qi 'oqsprovider' \
+                || die "oqsprovider is not installed or failed to load (build wallfacer/base with ENABLE_OQS_PROVIDER=1)"
+            OPENSSL_CONF="$FRODO_CNF" openssl list -kem-algorithms 2>/dev/null | grep -qi 'frodokem1344' \
+                || die "oqsprovider loaded without FrodoKEM-1344 support"
+            printf '%s\n' "$FRODO_CNF"
+            ;;
+        *)
+            die "unsupported WF_TLS_KEX_PROFILE='$PROFILE' (expected 'mlkem1024' or 'frodokem1344')"
+            ;;
+    esac
+}
+
+CNF=$(select_conf)
+
+case "${1:-env}" in
+    --check)
+        echo "wf-tls-policy: OK profile=$PROFILE conf=$CNF"
+        ;;
+    --exec)
+        shift
+        [ "$#" -gt 0 ] || die "--exec requires a command"
+        OPENSSL_CONF="$CNF" exec "$@"
+        ;;
+    env|--env)
+        printf 'OPENSSL_CONF=%s; export OPENSSL_CONF\n' "$CNF"
+        ;;
+    *)
+        die "unknown option '$1' (expected --check, --exec, or --env)"
+        ;;
+esac

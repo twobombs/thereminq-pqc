@@ -1,48 +1,212 @@
 #!/bin/sh
-# wf-sign <dir> <signing-key.pem>
+# wf-sign — Wallfacer offline dual-family artifact & bundle signer (wf-dual-sig-v2).
 #
-# Writes <dir>/MANIFEST.sha384 over every regular file in <dir> and signs it with
-# ML-DSA-87 into MANIFEST.sha384.sig (PRV-02..PRV-04, MSH-05). Then re-verifies with
-# wf-verify against the derived public key, so a bad signature never leaves this host.
+# Streams artifacts in 4 MiB chunks to compute dual-family digests (SHA3-256 + SHA-512),
+# embeds both public key SPKI DER SHA3-256 fingerprints into a canonical ASCII manifest,
+# signs with both SLH-DSA-SHA2-256s (FIPS 205) and ML-DSA-87 (FIPS 204) using domain-separated
+# context strings ('wf-dual-sig-v2:<role>:<alg>'), writes .wfsig2 atomically, and self-verifies
+# under both 'dual-and' and 'hash-only' policies before returning (PRV-02..PRV-04, Rev 2 Rec 1).
 #
-# Model directories should contain a model.meta (name, quant, source URL, licence, upstream hash)
-# before signing; it is hashed like every other file (PRV-03, WF-01).
-# Peer bundles should contain a SERIAL file with a strictly increasing integer (MSH-05).
+# Usage:
+#   wf-sign --role <gguf|bundle|container|pki|config>
+#           [--sig <out.wfsig2>]
+#           [--slh-key <slh-signing.key>]
+#           [--mldsa-key <mldsa-signing.key>]
+#           <target-file-or-dir> [<slh-signing.key> <mldsa-signing.key>]
 
 set -eu
+umask 077
 
-[ "$#" -eq 2 ] || { echo "usage: wf-sign <dir> <signing-key.pem>" >&2; exit 2; }
-DIR=$1
-KEY=$2
+ROLE=""
+SIG_OVERRIDE=""
+SLH_KEY=""
+MLDSA_KEY=""
+TARGET=""
 
-[ -d "$DIR" ] || { echo "wf-sign: $DIR is not a directory" >&2; exit 2; }
-[ -f "$KEY" ] || { echo "wf-sign: key $KEY not found" >&2; exit 2; }
-KEY=$(realpath "$KEY")
-openssl pkey -in "$KEY" -noout -text 2>/dev/null | head -n 1 | grep -q 'ML-DSA-87' \
-    || { echo "wf-sign: $KEY is not an ML-DSA-87 private key" >&2; exit 4; }
+usage() {
+    cat >&2 <<'EOF'
+usage: wf-sign --role <gguf|bundle|container|pki|config> [--sig <out.wfsig2>]
+               [--slh-key <slh.key>] [--mldsa-key <mldsa.key>]
+               <target-file-or-dir> [<slh.key> <mldsa.key>]
+EOF
+    exit 2
+}
 
-cd "$DIR"
-rm -f MANIFEST.sha384 MANIFEST.sha384.sig
+die() {
+    echo "wf-sign: $1" >&2
+    exit "${2:-1}"
+}
 
-LIST=$(find . -type f | sed 's|^\./||' | LC_ALL=C sort)
-[ -n "$LIST" ] || { echo "wf-sign: $DIR is empty" >&2; exit 6; }
-if printf '%s\n' "$LIST" | grep -Eq '[^A-Za-z0-9._/+-]'; then
-    echo "wf-sign: rename files first; allowed characters are A-Z a-z 0-9 . _ / + -" >&2
-    printf '%s\n' "$LIST" | grep -E '[^A-Za-z0-9._/+-]' >&2
-    exit 6
+ossl() {
+    env -u OPENSSL_CONF -u OPENSSL_MODULES openssl "$@"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --role)
+            [ "$#" -ge 2 ] || usage
+            ROLE=$2; shift 2 ;;
+        --sig)
+            [ "$#" -ge 2 ] || usage
+            SIG_OVERRIDE=$2; shift 2 ;;
+        --slh-key)
+            [ "$#" -ge 2 ] || usage
+            SLH_KEY=$2; shift 2 ;;
+        --mldsa-key)
+            [ "$#" -ge 2 ] || usage
+            MLDSA_KEY=$2; shift 2 ;;
+        -h|--help)
+            usage ;;
+        --)
+            shift; break ;;
+        -*)
+            die "unknown option $1" 2 ;;
+        *)
+            break ;;
+    esac
+done
+
+if [ "$#" -ge 1 ]; then TARGET=$1; shift; fi
+if [ "$#" -ge 1 ]; then SLH_KEY=$1; shift; fi
+if [ "$#" -ge 1 ]; then MLDSA_KEY=$1; shift; fi
+[ "$#" -eq 0 ] || usage
+
+[ -n "$TARGET" ] && [ -n "$ROLE" ] && [ -n "$SLH_KEY" ] && [ -n "$MLDSA_KEY" ] || usage
+
+case "$ROLE" in
+    gguf|bundle|container|pki|config) ;;
+    *) die "invalid role '$ROLE' (allowed: gguf, bundle, container, pki, config)" 2 ;;
+esac
+
+[ -f "$SLH_KEY" ] || die "SLH-DSA key $SLH_KEY not found" 2
+[ -f "$MLDSA_KEY" ] || die "ML-DSA key $MLDSA_KEY not found" 2
+SLH_KEY=$(realpath "$SLH_KEY")
+MLDSA_KEY=$(realpath "$MLDSA_KEY")
+
+# 1. Fail-closed provider & exact private key algorithm pinning.
+SLH_HDR=$(ossl pkey -provider default -in "$SLH_KEY" -text -noout 2>/dev/null | head -n 1 || true)
+[ "$SLH_HDR" = "SLH-DSA-SHA2-256s Private-Key:" ] \
+    || die "$SLH_KEY is not an SLH-DSA-SHA2-256s private key (got '${SLH_HDR:-invalid}')" 4
+
+MLDSA_HDR=$(ossl pkey -provider default -in "$MLDSA_KEY" -text -noout 2>/dev/null | head -n 1 || true)
+[ "$MLDSA_HDR" = "ML-DSA-87 Private-Key:" ] \
+    || die "$MLDSA_KEY is not an ML-DSA-87 private key (got '${MLDSA_HDR:-invalid}')" 4
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+ossl pkey -provider default -in "$SLH_KEY" -pubout -out "$TMP/slh.pub.pem" 2>/dev/null \
+    || die "failed to derive SLH-DSA-SHA2-256s public key" 4
+ossl pkey -provider default -in "$MLDSA_KEY" -pubout -out "$TMP/mldsa.pub.pem" 2>/dev/null \
+    || die "failed to derive ML-DSA-87 public key" 4
+
+SLH_SPKI_FP=$(ossl pkey -provider default -pubin -in "$TMP/slh.pub.pem" -outform DER 2>/dev/null \
+    | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}')
+MLDSA_SPKI_FP=$(ossl pkey -provider default -pubin -in "$TMP/mldsa.pub.pem" -outform DER 2>/dev/null \
+    | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}')
+[ "${#SLH_SPKI_FP}" -eq 64 ] && [ "${#MLDSA_SPKI_FP}" -eq 64 ] \
+    || die "failed to compute public key SPKI DER SHA3-256 fingerprints" 4
+
+# Helper: single-pass 4 MiB chunk streaming SHA3-256 + SHA-512 + byte count.
+stream_hash_file() {
+    sh_path=$1
+    sh_label=$2
+    sh_stat_bytes=$(stat -Lc '%s' -- "$sh_path") || die "cannot stat $sh_path" 6
+    rm -f "$TMP/p_sha3" "$TMP/p_sha512" "$TMP/h_sha3" "$TMP/h_sha512"
+    mkfifo "$TMP/p_sha3" "$TMP/p_sha512"
+    ossl dgst -provider default -sha3-256 -r < "$TMP/p_sha3" > "$TMP/h_sha3" &
+    sh_pid1=$!
+    ossl dgst -provider default -sha512 -r < "$TMP/p_sha512" > "$TMP/h_sha512" &
+    sh_pid2=$!
+    sh_stream_bytes=$(dd if="$sh_path" bs=4194304 status=none | tee "$TMP/p_sha3" "$TMP/p_sha512" | wc -c | tr -d '[:space:]')
+    wait "$sh_pid1" || die "SHA3-256 streaming failed on $sh_path" 6
+    wait "$sh_pid2" || die "SHA-512 streaming failed on $sh_path" 6
+    [ "$sh_stream_bytes" = "$sh_stat_bytes" ] || die "concurrent modification detected while hashing $sh_path" 6
+    sh_sha3=$(awk '{print toupper($1)}' "$TMP/h_sha3")
+    sh_sha512=$(awk '{print toupper($1)}' "$TMP/h_sha512")
+    printf 'file=%s %s %s %s\n' "$sh_label" "$sh_stream_bytes" "$sh_sha3" "$sh_sha512" >> "$TMP/manifest.txt"
+}
+
+if [ -d "$TARGET" ]; then
+    MODE="dir"
+    SIG_OUT=${SIG_OVERRIDE:-"$TARGET/MANIFEST.wfsig2"}
+    rm -f "$TARGET/MANIFEST.wfsig2" "$TARGET/MANIFEST.sha384" "$TARGET/MANIFEST.sha384.sig"
+    NON_REG=$(cd "$TARGET" && find . -mindepth 1 ! -type d ! -type f)
+    [ -z "$NON_REG" ] || die "directory $TARGET contains symlinks or special files" 6
+    ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/list.txt"
+    [ -s "$TMP/list.txt" ] || die "directory $TARGET is empty" 6
+    if grep -Eq '^/|(^|/)\.\.(/|$)|[^A-Za-z0-9._/+-]' "$TMP/list.txt"; then
+        echo "wf-sign: rename files first; allowed characters are A-Z a-z 0-9 . _ / + -" >&2
+        grep -E '^/|(^|/)\.\.(/|$)|[^A-Za-z0-9._/+-]' "$TMP/list.txt" >&2
+        exit 6
+    fi
+elif [ -f "$TARGET" ]; then
+    MODE="file"
+    SIG_OUT=${SIG_OVERRIDE:-"$TARGET.wfsig2"}
+    BASE_NAME=$(basename -- "$TARGET")
+    if printf '%s\n' "$BASE_NAME" | grep -Eq '[^A-Za-z0-9._+-]'; then
+        die "unsafe filename '$BASE_NAME'; allowed characters are A-Z a-z 0-9 . _ + -" 6
+    fi
+    printf '%s\n' "$BASE_NAME" > "$TMP/list.txt"
+else
+    die "$TARGET is neither a regular file nor a directory" 2
 fi
 
-# Write and sign under temporary names, then move both into place, so a failed run
-# never leaves a manifest without its signature.
-printf '%s\n' "$LIST" | while IFS= read -r f; do sha384sum -- "$f"; done > .MANIFEST.tmp
-openssl pkeyutl -sign -inkey "$KEY" -rawin -in .MANIFEST.tmp -out .MANIFEST.sig.tmp \
-    || { rm -f .MANIFEST.tmp .MANIFEST.sig.tmp; echo "wf-sign: signing failed" >&2; exit 5; }
-mv .MANIFEST.tmp MANIFEST.sha384
-mv .MANIFEST.sig.tmp MANIFEST.sha384.sig
+cat > "$TMP/manifest.txt" <<EOF
+format=wf-dual-sig-v2
+role=$ROLE
+mode=$MODE
+slh_dsa_alg=SLH-DSA-SHA2-256s
+slh_dsa_spki_sha3_256=$SLH_SPKI_FP
+ml_dsa_alg=ML-DSA-87
+ml_dsa_spki_sha3_256=$MLDSA_SPKI_FP
+EOF
 
-PUB=$(mktemp)
-trap 'rm -f "$PUB"' EXIT INT TERM
-openssl pkey -in "$KEY" -pubout -out "$PUB"
-cd - >/dev/null
-wf-verify "$DIR" "$PUB"
-echo "wf-sign: signed $(wc -l < "$DIR/MANIFEST.sha384") files in $DIR"
+while IFS= read -r item; do
+    if [ "$MODE" = "file" ]; then
+        stream_hash_file "$TARGET" "$item"
+    else
+        stream_hash_file "$TARGET/$item" "$item"
+    fi
+done < "$TMP/list.txt"
+
+# 2. Domain-separated dual-family signing (FIPS 205 SLH-DSA-SHA2-256s + FIPS 204 ML-DSA-87).
+ossl pkeyutl -provider default -sign -inkey "$SLH_KEY" \
+    -rawin -in "$TMP/manifest.txt" \
+    -pkeyopt "context-string:wf-dual-sig-v2:${ROLE}:SLH-DSA-SHA2-256s" \
+    -out "$TMP/slh.sig" \
+    || die "SLH-DSA-SHA2-256s signing failed" 5
+
+ossl pkeyutl -provider default -sign -inkey "$MLDSA_KEY" \
+    -rawin -in "$TMP/manifest.txt" \
+    -pkeyopt "context-string:wf-dual-sig-v2:${ROLE}:ML-DSA-87" \
+    -out "$TMP/mldsa.sig" \
+    || die "ML-DSA-87 signing failed" 5
+
+SIG_DIR=$(dirname -- "$SIG_OUT")
+SIG_TMP="$SIG_DIR/.$(basename -- "$SIG_OUT").$$.tmp"
+{
+    echo "-----BEGIN WF-DUAL-SIG-V2 MANIFEST-----"
+    cat "$TMP/manifest.txt"
+    echo "-----END WF-DUAL-SIG-V2 MANIFEST-----"
+    echo "-----BEGIN SLH-DSA-SHA2-256s SIGNATURE-----"
+    base64 -w 64 < "$TMP/slh.sig"
+    echo "-----END SLH-DSA-SHA2-256s SIGNATURE-----"
+    echo "-----BEGIN ML-DSA-87 SIGNATURE-----"
+    base64 -w 64 < "$TMP/mldsa.sig"
+    echo "-----END ML-DSA-87 SIGNATURE-----"
+} > "$SIG_TMP"
+chmod 0644 "$SIG_TMP"
+mv "$SIG_TMP" "$SIG_OUT"
+
+# 3. Fail-closed self-verification under BOTH steady-state 'dual-and' and emergency 'hash-only' policies.
+VERIFY_BIN=$(command -v wf-verify || echo "$(dirname "$0")/../base/wf-verify")
+"$VERIFY_BIN" --role "$ROLE" --policy dual-and --sig "$SIG_OUT" \
+    --slh-pub "$TMP/slh.pub.pem" --mldsa-pub "$TMP/mldsa.pub.pem" "$TARGET" >/dev/null \
+    || { rm -f "$SIG_OUT"; die "post-sign dual-and self-verification failed" 5; }
+
+"$VERIFY_BIN" --role "$ROLE" --policy hash-only --sig "$SIG_OUT" \
+    --slh-pub "$TMP/slh.pub.pem" "$TARGET" >/dev/null \
+    || { rm -f "$SIG_OUT"; die "post-sign hash-only self-verification failed" 5; }
+
+echo "wf-sign: signed $(wc -l < "$TMP/list.txt" | tr -d '[:space:]') entry(s) in $TARGET -> $SIG_OUT (role=$ROLE, SLH-DSA-SHA2-256s + ML-DSA-87)"

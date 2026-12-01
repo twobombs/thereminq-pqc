@@ -49,7 +49,9 @@ Environment: `PQC_CERT_ROOT`, `PQC_BACKUP_ROOT`, `PQC_PROFILES_FILE`.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--ca FILE` | none | PQC root for verifying the ML-DSA chain |
+| `--ca FILE` | none | PQC root (`pqc-web-root.pem` or `pqc-slh-root.pem`) for verifying the PQC chain |
+| `--slh-ca FILE` | none | `SLH-DSA-SHA2-256s` Cold Root A (`pqc-slh-root.pem`) for dual-family verification |
+| `--slh-cross-cert FILE` | none | `web-mldsa-int-by-slh.crt.pem` when the server sends the browser-path chain on the wire |
 | `--classic-ca FILE` | system store | CA bundle for the classical chain |
 | `--sni NAME` | target host | SNI and hostname check |
 | `--format` | `table` | `table`, `tsv`, `json` |
@@ -59,13 +61,16 @@ Environment: `PQC_CERT_ROOT`, `PQC_BACKUP_ROOT`, `PQC_PROFILES_FILE`.
 
 | Field | Meaning |
 | --- | --- |
-| `level` | `L0 NO-PQC`, `L1 PQC-KEX`, `L2 DUAL`, `L3 PQC-ONLY`, `ERR unreachable` |
+| `level` | `L0 NO-PQC`, `L1 PQC-KEX`, `L2 DUAL`, `L3 [LATTICE-ONLY]`, `L3 [MULTI-FAMILY]`, optional `[LOW-RANK-WARN]`, `ERR unreachable` |
 | `profile` | Inferred: `compat`, `pqc-first`, `pqc-only` |
-| `hybrid_groups` | Hybrid groups the server accepted, each tested alone |
+| `diversity` | `NONE`, `LATTICE-ONLY`, `SINGLE-FAMILY`, `MULTI-FAMILY` |
+| `pqc_families` | Active PQC families (`module-lattice`, `hash-based`, `unstructured-lwe`, `code-based`) |
+| `low_rank_warn` | `yes` when `ML-KEM-512` ($k=2$) or `ML-DSA-44` ($k=4$) is accepted/served, else `no` |
+| `hybrid_groups` | Hybrid / PQC groups the server accepted, each tested alone |
 | `classical_kex_accepted` | TLS 1.3 with classical groups only succeeded |
 | `tls12_accepted` | TLS 1.2 succeeded |
 | `legacy_auth`, `legacy_verify` | Chain served to a classical-only client, verification result |
-| `pqc_auth`, `pqc_verify` | Chain served to an ML-DSA-only client, verification against `--ca` |
+| `pqc_auth`, `pqc_verify`, `slh_verify` | Chain served to a PQC client, verification against `--ca` and `--slh-ca` |
 | `default_client_gets` | Chain an OpenSSL 3.5 client with default settings receives |
 | `pqc_handshake_bytes` | Bytes read by the client in the ML-DSA handshake |
 | `pqc_leaf_days`, `legacy_leaf_days` | Remaining validity |
@@ -75,9 +80,9 @@ Environment: `PQC_CERT_ROOT`, `PQC_BACKUP_ROOT`, `PQC_PROFILES_FILE`.
 | Variable | Default |
 | --- | --- |
 | `PQC_CA_DIR` | `./pqc-ca` |
-| `PQC_CA_ALG` | `ML-DSA-87` (root and intermediate) |
-| `PQC_LEAF_ALG` | `ML-DSA-65` |
-| `PQC_LEAF_DAYS` / `PQC_LEAF_MAX_DAYS` | `30` / `90` |
+| `PQC_CA_ALG` / `PQC_INT_ALG` | `ML-DSA-87` (Cold Root B & cross-certified intermediate; `ML-DSA-65` allowed on MTU-bound paths; Cold Root A is always `SLH-DSA-SHA2-256s`) |
+| `PQC_LEAF_ALG` | `ML-DSA-87` ($k=8$ preferred; `ML-DSA-65` if MTU-bound; `ML-DSA-44` prohibited) |
+| `PQC_LEAF_DAYS` / `PQC_LEAF_MAX_DAYS` | `30` / `30` (14–30d short-lived leaf policy) |
 | `PQC_ROOT_DAYS` / `PQC_INT_DAYS` | `3650` / `730` |
 
 ## `pqc-k8s`

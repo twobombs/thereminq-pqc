@@ -12,7 +12,8 @@ set -a; . ./.env; set +a
 : "${ROSENPASS_VERSION:?set ROSENPASS_VERSION in .env}"
 
 docker build --pull -t wallfacer/base:latest \
-    --build-arg DEBIAN_IMAGE="$DEBIAN_IMAGE" base
+    --build-arg DEBIAN_IMAGE="$DEBIAN_IMAGE" \
+    --build-arg ENABLE_OQS_PROVIDER="${ENABLE_OQS_PROVIDER:-0}" base
 
 docker build -t wallfacer/pki:latest pki
 

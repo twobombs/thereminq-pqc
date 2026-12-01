@@ -47,11 +47,18 @@ docker run -d --name pqc-up-$$ --network $NET --network-alias upstream -v "$KIT/
 
 expect_for() {
     case "$1" in
-        compat)    echo "level=L2* profile=compat default_client_gets=EC* pqc_verify=ok legacy_verify=ok" ;;
-        pqc-first) echo "level=L2* profile=pqc-first default_client_gets=ML-DSA-65 pqc_verify=ok legacy_verify=ok" ;;
-        pqc-only)  echo "level=L3* profile=pqc-only legacy_auth=none classical_kex_accepted=no tls12_accepted=no pqc_verify=ok" ;;
+        compat)    echo "level=L2* profile=compat default_client_gets=EC* pqc_auth=ML-DSA-87 pqc_verify=ok legacy_verify=ok low_rank_warn=no" ;;
+        pqc-first) echo "level=L2* profile=pqc-first default_client_gets=ML-DSA-87 pqc_verify=ok legacy_verify=ok low_rank_warn=no" ;;
+        pqc-only)  echo "level=L3* profile=pqc-only diversity=LATTICE-ONLY legacy_auth=none classical_kex_accepted=no tls12_accepted=no pqc_verify=ok low_rank_warn=no" ;;
     esac
 }
+
+tools '
+set -e
+cd /w
+openssl verify -x509_strict -verify_hostname site.test -CAfile ca/trust/pqc-slh-root.pem -untrusted leaves/site/chain-slh.pem leaves/site/cert.pem >/dev/null
+openssl verify -x509_strict -verify_hostname site.test -CAfile ca/trust/pqc-web-root.pem -untrusted leaves/site/chain.pem leaves/site/cert.pem >/dev/null
+' && ok "cross-certified leaf passes openssl verify -x509_strict independently under SLH-DSA & ML-DSA cold roots" || bad "dual-root x509_strict"
 
 for server in nginx apache; do
   for prof in compat pqc-first pqc-only; do
@@ -75,7 +82,19 @@ for server in nginx apache; do
            python3 /t/assert_eval.py /w/e1.json $(expect_for $prof) && python3 /t/assert_eval.py /w/e2.json $(expect_for $prof)" \
         && ok "pqc-eval site.test + api.site.test match $prof" || bad "pqc-eval $server $prof"
 
-    sigalg_flag=""; [ $prof = pqc-only ] && sigalg_flag="--sigalgs mldsa65"
+    if [ $prof = pqc-only ]; then
+        tools "pqc-eval --format json --timeout 5 --ca /w/ca/trust/pqc-web-root.pem \
+                 --slh-ca /w/ca/trust/pqc-slh-root.pem --slh-cross-cert /w/ca/trust/web-mldsa-int-by-slh.crt.pem \
+                 --sni site.test edge:8443 > /w/eslh.json
+               python3 /t/assert_eval.py /w/eslh.json 'level=L3 [MULTI-FAMILY]' diversity=MULTI-FAMILY slh_verify=ok low_rank_warn=no &&
+               ip=\$(getent hosts edge | cut -d' ' -f1) &&
+               OPENSSL_CONF=/k/profiles/client-pqc-strict.cnf curl -fsS -o /dev/null --cacert /w/ca/trust/pqc-slh-bundle.pem \
+                 --resolve site.test:8443:\$ip https://site.test:8443/" \
+            && ok "pqc-only SLH-DSA cross-cert grades L3 [MULTI-FAMILY] and verifies strict curl against SLH-DSA root" \
+            || bad "pqc-only multi-family $server"
+    fi
+
+    sigalg_flag=""; [ $prof = pqc-only ] && sigalg_flag="--sigalgs mldsa87:mldsa65"
     tools "ip=\$(getent hosts edge | cut -d' ' -f1)
            curl -fsS --cacert /w/bundle.pem --resolve site.test:8443:\$ip --resolve api.site.test:8443:\$ip https://site.test:8443/hello > /w/r1.json
            curl -fsS --cacert /w/bundle.pem --resolve api.site.test:8443:\$ip https://api.site.test:8443/v1 > /w/r2.json
@@ -106,12 +125,12 @@ print(\"group header:\", g)'" \
         && ok "strict client profile gets the ML-DSA chain (compat: default curl with PQC root only fails)" || bad "strict client $server $prof"
 
     if [ $prof = compat ]; then
-        old=$(tools "openssl s_client -connect edge:8443 -servername site.test -sigalgs mldsa65 </dev/null 2>/dev/null | openssl x509 -noout -serial")
+        old=$(tools "openssl s_client -connect edge:8443 -servername site.test -sigalgs mldsa87:mldsa65 </dev/null 2>/dev/null | openssl x509 -noout -serial")
         tools 'cd /w && rm -rf leaves/site && pqc-ca issue site site.test www.site.test --out leaves >/dev/null 2>&1 &&
                cp leaves/site/fullchain.pem sites/site/pqc/tls.crt.new && cp leaves/site/privkey.pem sites/site/pqc/tls.key.new &&
                chmod a+r sites/site/pqc/*.new && mv sites/site/pqc/tls.key.new sites/site/pqc/tls.key && mv sites/site/pqc/tls.crt.new sites/site/pqc/tls.crt'
         sleep 7
-        new=$(tools "openssl s_client -connect edge:8443 -servername site.test -sigalgs mldsa65 </dev/null 2>/dev/null | openssl x509 -noout -serial")
+        new=$(tools "openssl s_client -connect edge:8443 -servername site.test -sigalgs mldsa87:mldsa65 </dev/null 2>/dev/null | openssl x509 -noout -serial")
         [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ] && ok "ML-DSA certificate rotation picked up without restart" \
             || { bad "rotation ($old -> $new)"; docker logs pqc-edge-$$ 2>&1 | tail -5; }
     fi

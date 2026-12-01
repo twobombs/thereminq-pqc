@@ -1,11 +1,13 @@
-# OpenSSL 3.5 client profile: require post-quantum authentication and hybrid key exchange.
+# OpenSSL 3.5 client profile: require high-rank post-quantum authentication and hybrid key exchange.
 #
+#   # Browser-bridge root (Cold Root B, ML-DSA-87):
 #   OPENSSL_CONF=/path/client-pqc-strict.cnf curl --cacert pqc-web-root.pem https://site.example/
-#   OPENSSL_CONF=/path/client-pqc-strict.cnf python3 app.py      (ssl.create_default_context(cafile=...))
+#   # Hash-only trust anchor (Cold Root A, SLH-DSA-SHA2-256s + Cross-Cert 1 or fullchain-slh.pem):
+#   OPENSSL_CONF=/path/client-pqc-strict.cnf curl --cacert pqc-slh-bundle.pem https://site.example/
 #
 # Every program that uses the default libssl context picks this up (curl, wget, git, Python, Ruby, PHP).
-# Offering only ML-DSA makes dual-stack servers in any profile send the ML-DSA chain. Combined with a trust
-# store holding only the PQC root, a forged classical certificate cannot be accepted (no downgrade).
+# Offering only high-rank ML-DSA (mldsa87:mldsa65; ML-DSA-44 prohibited per CIRG 2026) makes dual-stack
+# servers in any profile send the ML-DSA chain, and native OpenSSL 3.5 validates SLH-DSA root anchors.
 
 openssl_conf = openssl_init
 
@@ -17,5 +19,6 @@ system_default = system_default_sect
 
 [system_default_sect]
 MinProtocol = TLSv1.3
-Groups = X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024
-SignatureAlgorithms = mldsa65:mldsa87:mldsa44
+Groups = SecP384r1MLKEM1024:X25519MLKEM768:SecP256r1MLKEM768
+SignatureAlgorithms = mldsa87:mldsa65
+

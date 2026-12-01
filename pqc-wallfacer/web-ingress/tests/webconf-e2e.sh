@@ -43,7 +43,18 @@ for s in "a.test a.test www.a.test" "b.test b.test" "c.test c.test" "d.test d.te
 done
 chmod 0644 /etc/pqc/certs/*/privkey.pem   # test only: nginx workers read keys as root here anyway
 ROOT=$W/ca/trust/pqc-web-root.pem
-check "pqc-ca issued 4 ML-DSA leaves" test "$(ls /etc/pqc/certs/*/fullchain.pem | wc -l)" = 4
+check "pqc-ca issued 4 ML-DSA-87 leaves + SLH-DSA cross-chains" test "$(ls /etc/pqc/certs/*/fullchain-slh.pem | wc -l)" = 4
+check "pqc-ca prohibits ML-DSA-44 leaf generation (CIRG 2026)" bash -c "! PQC_LEAF_ALG=ML-DSA-44 $B/pqc-ca key-csr bad44 bad44.test --out $W >/dev/null 2>&1"
+check "pqc-ca enforces <=30d short-lived leaf cap" bash -c "! $B/pqc-ca issue badlife badlife.test --out $W --days 31 >/dev/null 2>&1"
+
+# Verify pqc-eval [LOW-RANK-WARN] on a standalone ML-DSA-44 + MLKEM512 s_server
+openssl genpkey -algorithm ML-DSA-44 -out $W/lr44.key
+openssl req -x509 -new -key $W/lr44.key -subj /CN=lowrank.test -addext subjectAltName=DNS:lowrank.test -days 7 -out $W/lr44.crt 2>/dev/null
+openssl s_server -accept 19443 -cert $W/lr44.crt -key $W/lr44.key -groups MLKEM512:X25519MLKEM768 -tls1_3 -www -quiet &
+LR_PID=$!
+sleep 1
+$B/pqc-eval --format json --timeout 5 --ca $W/lr44.crt --sni lowrank.test 127.0.0.1:19443 > $W/lr.json 2>/dev/null
+kill $LR_PID 2>/dev/null || true
 
 eval_json() {   # out target sni
     $B/pqc-eval --format json --timeout 5 --ca "$ROOT" --classic-ca $W/cca.crt --sni "$3" "$2" > "$1" 2>/dev/null
@@ -52,11 +63,14 @@ expect() {   # label json key=val...
     local label=$1 j=$2; shift 2
     if python3 $K/tests/assert_eval.py "$j" "$@"; then ok "$label"; else bad "$label"; fi
 }
+expect "pqc-eval flags [LOW-RANK-WARN] on ML-DSA-44 + ML-KEM-512 endpoint" $W/lr.json \
+    "level=L3 [LATTICE-ONLY] [LOW-RANK-WARN]" "low_rank_warn=yes" "pqc_auth=ML-DSA-44"
+
 profile_expect() {   # profile -> assertions
     case "$1" in
-        compat)    echo "level=L2* profile=compat default_client_gets=EC* pqc_auth=ML-DSA-65 pqc_verify=ok legacy_verify=ok hybrid_groups=X25519MLKEM768*" ;;
-        pqc-first) echo "level=L2* profile=pqc-first default_client_gets=ML-DSA-65 pqc_verify=ok legacy_verify=ok" ;;
-        pqc-only)  echo "level=L3* profile=pqc-only legacy_auth=none classical_kex_accepted=no tls12_accepted=no pqc_verify=ok" ;;
+        compat)    echo "level=L2* profile=compat default_client_gets=EC* pqc_auth=ML-DSA-87 pqc_verify=ok legacy_verify=ok low_rank_warn=no hybrid_groups=X25519MLKEM768*" ;;
+        pqc-first) echo "level=L2* profile=pqc-first default_client_gets=ML-DSA-87 pqc_verify=ok legacy_verify=ok low_rank_warn=no" ;;
+        pqc-only)  echo "level=L3* profile=pqc-only diversity=LATTICE-ONLY pqc_auth=ML-DSA-87 legacy_auth=none classical_kex_accepted=no tls12_accepted=no pqc_verify=ok low_rank_warn=no" ;;
     esac
 }
 

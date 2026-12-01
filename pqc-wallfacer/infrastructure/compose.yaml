@@ -51,9 +51,11 @@ services:
       WF_FORWARD_IF: ${WF_FORWARD_IF:-}
       WF_KEY_RELAY: ${WF_KEY_RELAY:-radio}                  # radio (default) or paper-qr
       WF_PQSK_SHA3_256: ${WF_PQSK_SHA3_256:-}               # optional SHA3-256 pin for pqsk
+      WF_VERIFY_POLICY: ${WF_VERIFY_POLICY:-dual-and}       # dual-and (default) or hash-only emergency fallback
     volumes:
-      - ./runtime/bundle:/bundle:ro                         # signed peer bundle (MSH-02, MSH-05)
-      - ./runtime/trust/overlay.pub.pem:/trust/overlay.pub.pem:ro
+      - ./runtime/bundle:/bundle:ro                         # dual-signed peer bundle (MSH-02, MSH-05)
+      - ./runtime/trust/overlay-slh.pub.pem:/trust/overlay-slh.pub.pem:ro
+      - ./runtime/trust/overlay-mldsa.pub.pem:/trust/overlay-mldsa.pub.pem:ro
       - ./runtime/secret/rosenpass:/secret:ro               # on-node rp genkey or paper-QR decoded pqsk (MSH-04)
       - gateway_state:/var/lib/wallfacer                    # accepted bundle serial (rollback guard)
 
@@ -64,6 +66,9 @@ services:
     environment:
       WF_UPSTREAM: http://inference:8080
       WF_OUTPUT_MODE: block
+      WF_VERIFY_POLICY: ${WF_VERIFY_POLICY:-dual-and}
+      WF_TLS_KEX_PROFILE: ${WF_TLS_KEX_PROFILE:-mlkem1024}
+      WF_ENABLE_OQS_PROVIDER: ${WF_ENABLE_OQS_PROVIDER:-0}
     volumes:
       - ./runtime/policy.json:/etc/wallfacer/policy.json:ro  # GATE-04 allow-list
     mem_limit: 2g
@@ -78,9 +83,13 @@ services:
     environment:
       WF_CTX: ${WF_CTX:-8192}
       WF_GPU_LAYERS: ${WF_GPU_LAYERS:-999}
+      WF_VERIFY_POLICY: ${WF_VERIFY_POLICY:-dual-and}
+      WF_TLS_KEX_PROFILE: ${WF_TLS_KEX_PROFILE:-mlkem1024}
+      WF_ENABLE_OQS_PROVIDER: ${WF_ENABLE_OQS_PROVIDER:-0}
     volumes:
-      - ./runtime/models/current:/models/current:ro          # wf-sign'ed model dir (PRV-03)
-      - ./runtime/trust/artifact.pub.pem:/trust/artifact.pub.pem:ro
+      - ./runtime/models/current:/models/current:ro          # wf-sign v2 model dir (PRV-03, Rev 2 Phase 2)
+      - ./runtime/trust/artifact-slh.pub.pem:/trust/artifact-slh.pub.pem:ro
+      - ./runtime/trust/artifact-mldsa.pub.pem:/trust/artifact-mldsa.pub.pem:ro
 
   # ThereminQ Jupyter desktop as the enclave UI. Runs as root (upstream image layout),
   # so it gets no capabilities and no route out instead of a read-only root.

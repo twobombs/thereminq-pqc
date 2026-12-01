@@ -13,26 +13,26 @@ As detailed in the `wallfacer-architecture-flow.jpeg` schematic and `The_Wallfac
 1. **Layer 1: Dark Perimeter (WireGuard & Rosenpass)**
    Establishes a quantum-resistant hybrid tunnel using Rosenpass for post-quantum key encapsulation alongside WireGuard. This layer ensures out-of-band key establishment (Classic McEliece / ML-KEM-768) and mutual attestation, protecting against "Harvest Now, Decrypt Later" (HNDL) attacks. When the LoRa / Reticulum radio network is unavailable, denied, or disallowed for private key material, nodes can relay PQC private keys and static keys physically via the **Out-of-Band Paper QR Key-Roll** (`wallfacer/keyroll` / `wallfacer_paper_keyroll.py`).
 
-2. **Layer 2: Private PQC PKI**
-   Utilizes OpenSSL 3.5 to implement a post-quantum Public Key Infrastructure. It relies on ML-KEM-768 for key encapsulation and ML-DSA-87 for digital signatures, managing certificate issuance and transitioned trust anchors. Offline signing and CA private keys can also be backed up or relayed between air-gapped hosts via passphrase-sealed (`scrypt` + `AES-256-GCM`) paper QR sheets and verified with `wf-ca fingerprint`.
+2. **Layer 2: Private PQC PKI (Dual-Root & Hash-Only Cold Anchor)**
+   Utilizes native OpenSSL 3.5 to enforce `SLH-DSA-SHA2-256s` (FIPS 205, stateless hash-based) as the sole air-gapped enclave cold root (`10y`), issuing a pure `SLH-DSA-SHA2-256s` Enclave Intermediate CA (`3y`) and bumping internal key encapsulation from `ML-KEM-768` ($k=3$) to `ML-KEM-1024` ($k=4$, with optional provider-gated `FrodoKEM-1344` / `HQC` for enclave-internal TLS). For browser-facing web ingress (`pqc-ca`), a single name-constrained `ML-DSA-87` ($k=8$) intermediate is cross-certified under both Cold Root A (`SLH-DSA-SHA2-256s`) and Bridge Root B (`ML-DSA-87`). Both 10-year cold root `SHA3-256` fingerprints and dual artifact public keys are provisioned on numbered A4 QR ceremony sheets via `wf-keyroll ceremony`.
 
-3. **Layer 3: Artifact Provenance Guard**
-   Enforces strict integrity checks on all executable artifacts, including container images and LLM weights (GGUF format). It verifies ML-DSA-87 signatures from the trusted, crypto-verified registry before allowing any component into the enclave.
+3. **Layer 3: Dual-Family Artifact Provenance Guard (`wf-dual-sig-v2`)**
+   Enforces a fail-closed `SLH-DSA-SHA2-256s` + `ML-DSA-87` AND-combiner (`wf-sign` / `wf-verify` v2) over all GGUF model weights, peer bundles, container archives, and configs. Streams multi-gigabyte artifacts in 4 MiB chunks through dual-family digests (`SHA3-256` Keccak sponge + `SHA-512` Merkle-Damgard), embeds both public key `SPKI` DER `SHA3-256` fingerprints inside the canonical ASCII manifest, binds FIPS 204/205 domain-separation context strings (`wf-dual-sig-v2:<role>:<alg>`), and supports zero-resign emergency `WF_VERIFY_POLICY=hash-only` fallback.
 
-4. **Layer 4: Semantic API Gatekeeper**
-   Operates within the air-gapped internal application enclave. It scrutinizes all interactions with the LLM (e.g., a 70B parameter model) by applying semantic intent scoring, injection blocking, and zero cloud state leakage policies.
+4. **Layer 4: Semantic API Gatekeeper & Web Ingress Evaluation**
+   Within the enclave, the Gatekeeper scrutinizes all LLM interactions with allow-lists, syntax/entropy firewalls, and the CPU-hosted Merlin classifier. At the web perimeter, `pqc-eval` grades TLS endpoints across `L0`–`L3`, distinguishing `L3 [LATTICE-ONLY]` from `L3 [MULTI-FAMILY]` and flagging low-rank module-lattice deployments (`ML-KEM-512` / `ML-DSA-44`) with `[LOW-RANK-WARN]`.
 
 ## Out-of-Band Key Relay Workflow (Radio vs. Paper QR Alternative)
 
 ```mermaid
 flowchart LR
-    Src["Provisioning / Offline Host\n(PQC Private Key: pqsk / ML-DSA-87 / ML-KEM)"]
+    Src["Provisioning / Offline Host\n(PQC Private Key: pqsk / SLH-DSA / ML-DSA / ML-KEM-1024)"]
     Choice{"Relay Channel\n(WF_KEY_RELAY)"}
     Radio["LoRa / Reticulum Radio Network\n(188-byte Rosenpass ciphertexts &\nfixed-size envelopes only)"]
-    PaperEnc["Air-Gapped Paper QR Encode\n(wf-keyroll encode --allow-secret --seal\nscrypt + AES-256-GCM -> 2 A4 sheets)"]
+    PaperEnc["Air-Gapped Paper QR Encode & Ceremony\n(wf-keyroll encode --allow-secret --seal /\nwf-keyroll ceremony -> A4 QR sheets)"]
     Courier["Physical Transport\n(Sheets + Separate Voice/2nd-Channel\nPassphrase & SHA3-256 Read-Back)"]
     PaperDec["Air-Gapped Paper QR Decode\n(wf-keyroll decode --expect SHA3-256\n--write-checksum -> mode 0600)"]
-    Gateway["Wallfacer Gateway\n(gateway-entrypoint.sh verifies mode &\nSHA3-256 before starting Rosenpass)"]
+    Gateway["Wallfacer Enclave & Gateway\n(gateway-entrypoint.sh & wf-verify v2\nfail-closed verification)"]
 
     Src --> Choice
     Choice -->|"WF_KEY_RELAY=radio\n(on-node rp genkey)"| Radio
@@ -43,10 +43,10 @@ flowchart LR
 
 ## Key Concepts and Components
 
-*   **Rosenpass**: A post-quantum secure key encapsulation mechanism used in conjunction with WireGuard to secure the outer perimeter against quantum adversaries.
-*   **Paper QR Key-Roll (`wf-keyroll`)**: Air-gapped physical alternative to radio/IP transport for relaying PQC private keys (Classic McEliece `pqsk`, ML-DSA-87, ML-KEM-768/1024, SLH-DSA-SHA2-256s, PKCS#8 PEM), static public keys, and PSKs using `WFK1` Base45 QR frames with per-frame CRC32, SHA3-256 manifest verification, and optional `WFSEAL1` (`scrypt` + `AES-256-GCM`) passphrase sealing.
-*   **ML-DSA-87**: The primary post-quantum digital signature algorithm used for code and model provenance.
-*   **ML-KEM-768**: The key encapsulation mechanism for establishing secure communications within the PKI and perimeter layers.
+*   **Rosenpass**: A post-quantum secure key encapsulation mechanism (Classic McEliece 460896 + Kyber/ML-KEM + 256-bit PSK) used alongside WireGuard at Layer 1.
+*   **Paper QR Key-Roll (`wf-keyroll`)**: Air-gapped physical alternative to radio/IP transport for relaying PQC private keys (`--allow-secret --seal`), static public keys, PSKs, and dual-family ceremony records (`wf-keyroll ceremony`) on numbered A4 QR sheets.
+*   **`SLH-DSA-SHA2-256s` + `ML-DSA-87` (`wf-dual-sig-v2`)**: Dual-family stateless hash-based (FIPS 205) + high-rank module-lattice ($k=8$, FIPS 204) AND-combiner eliminating correlated single-family provenance risk with zero-resign `hash-only` fallback.
+*   **`ML-KEM-1024` & `FrodoKEM-1344`**: High-rank ($k=4$) internal KEM baseline (`SecP384r1MLKEM1024`) paired with staged provider-gated `FrodoKEM-1344` (unstructured LWE, ISO/IEC 18033-2 Amd 2:2026) and secondary `HQC` for enclave-internal TLS agility.
 
 ## Relevant Academic Context
 

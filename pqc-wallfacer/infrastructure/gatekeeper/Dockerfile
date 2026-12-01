@@ -15,10 +15,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv git \
  && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
- && /opt/venv/bin/pip install --no-cache-dir "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu \
- && /opt/venv/bin/pip install --no-cache-dir "git+https://github.com/kontext-security/merlin@${MERLIN_REF}" huggingface_hub
-RUN /opt/venv/bin/python -c "from huggingface_hub import snapshot_download; \
+ && env -u OPENSSL_CONF /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+ && env -u OPENSSL_CONF /opt/venv/bin/pip install --no-cache-dir "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu \
+ && env -u OPENSSL_CONF /opt/venv/bin/pip install --no-cache-dir "git+https://github.com/kontext-security/merlin@${MERLIN_REF}" huggingface_hub
+RUN env -u OPENSSL_CONF /opt/venv/bin/python -c "from huggingface_hub import snapshot_download; \
 snapshot_download('kontext-security/Merlin', revision='${MERLIN_HF_REVISION}', local_dir='/opt/merlin-model')" \
  && rm -rf /opt/merlin-model/.cache \
  && echo "${MERLIN_SAFETENSORS_SHA256}  /opt/merlin-model/model.safetensors" | sha256sum -c - \

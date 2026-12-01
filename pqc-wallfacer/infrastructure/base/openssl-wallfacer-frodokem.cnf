@@ -1,0 +1,30 @@
+# Wallfacer provider-gated non-lattice enclave-internal TLS policy (Rev 2 Rec 3).
+# Activated ONLY when wallfacer/base is built with ENABLE_OQS_PROVIDER=1 and runtime sets
+# WF_ENABLE_OQS_PROVIDER=1 + WF_TLS_KEX_PROFILE=frodokem1344 (via wf-tls-policy).
+#
+# Prioritizes FrodoKEM-1344 (unstructured LWE, ISO/IEC 18033-2 Amd 2:2026) first, with
+# code-based HQC-256 as secondary option pending final FIPS 207 publication, and
+# SecP384r1MLKEM1024 (k=4) as high-rank hybrid fallback.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+ssl_conf = ssl_sect
+
+[provider_sect]
+default = default_sect
+oqsprovider = oqsprovider_sect
+
+[default_sect]
+activate = 1
+
+[oqsprovider_sect]
+activate = 1
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+MinProtocol = TLSv1.3
+Groups = p521_frodokem1344aes:frodokem1344aes:p521_frodokem1344shake:frodokem1344shake:p521_hqc256:hqc256:SecP384r1MLKEM1024

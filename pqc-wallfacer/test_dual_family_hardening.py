@@ -623,6 +623,19 @@ chmod -R a+rX /w/pki /w/web /w/mldsa65.pub.pem /w/slh-leaf.crt /w/samecn-int.crt
 """)
         self.assertEqual(pki_res.returncode, 0, pki_res.stderr)
 
+        # Corrupt 1 byte inside the final signature BIT STRING of a genuine Cold Root A
+        # (issuer == subject, CA:TRUE, keyUsage, SKI, and OIDs remain 100% valid — only -check_ss_sig catches it)
+        import base64 as _b64
+        root_a_pem = (self.work / "pki" / "root" / "root.crt").read_text()
+        b64_body = "".join(ln.strip() for ln in root_a_pem.splitlines() if ln.strip() and not ln.startswith("-----"))
+        der_ba = bytearray(_b64.b64decode(b64_body))
+        der_ba[-10] ^= 0xFF
+        corrupt_b64 = _b64.encodebytes(bytes(der_ba)).decode("ascii")
+        (self.work / "corrupt-sig-root-a.crt").write_text(
+            "-----BEGIN CERTIFICATE-----\n" + corrupt_b64 + "-----END CERTIFICATE-----\n"
+        )
+        os.chmod(self.work / "corrupt-sig-root-a.crt", 0o644)
+
         slh_root = "/w/pki/root/root.crt"
         mld_root = "/w/pki/root-mldsa/root.crt"
         slh_pub = "/w/pki/keys/artifact-slh.pub.pem"
@@ -637,6 +650,7 @@ chmod -R a+rX /w/pki /w/web /w/mldsa65.pub.pem /w/slh-leaf.crt /w/samecn-int.crt
             ("SLH-DSA Enclave Int CA passed as Cold Root A", "/w/pki/tls/int.crt", mld_root, slh_pub, mld_pub),
             ("self-signed SLH-DSA non-CA leaf passed as Cold Root A", "/w/slh-leaf.crt", mld_root, slh_pub, mld_pub),
             ("same-CN SLH-DSA intermediate passed as Cold Root A", "/w/samecn-int.crt", mld_root, slh_pub, mld_pub),
+            ("corrupted signature on genuine Cold Root A", "/w/corrupt-sig-root-a.crt", mld_root, slh_pub, mld_pub),
             ("ML-DSA int signed by ML-DSA passed as Cold Root B", slh_root, "/w/web/web-mldsa-int-by-mldsa.crt.pem", slh_pub, mld_pub),
             ("cross-signed int passed as ML-DSA root", slh_root, "/w/web/web-mldsa-int-by-slh.crt.pem", slh_pub, mld_pub),
             ("private key passed as slh pubkey", slh_root, mld_root, "/w/pki/keys/artifact-slh.key", mld_pub),
@@ -650,6 +664,28 @@ chmod -R a+rX /w/pki /w/web /w/mldsa65.pub.pem /w/slh-leaf.crt /w/samecn-int.crt
             )
             self.assertNotEqual(res.returncode, 0, f"ceremony accepted invalid input ({label}): {res.stdout}")
             self.assertIn("REFUSED", res.stderr, f"ceremony ({label}) missing REFUSED: {res.stderr}")
+            if "corrupted signature" in label:
+                self.assertIn("self-signature", res.stderr, f"expected self-signature refusal: {res.stderr}")
+
+        # Missing or older OpenSSL (< 3.5) on PATH MUST fail closed instead of skipping verification
+        old_ossl_dir = self.work / "old_ossl"
+        old_ossl_dir.mkdir(exist_ok=True)
+        stub_ossl = old_ossl_dir / "openssl"
+        stub_ossl.write_text("#!/bin/sh\necho 'OpenSSL 3.0.13 30 Jan 2024'\n")
+        os.chmod(stub_ossl, 0o755)
+        old_res = run_cmd([
+            "docker", "run", "--rm", "--network", "none",
+            "-u", f"{os.getuid()}:{os.getgid()}",
+            "-e", "PATH=/w/old_ossl:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin",
+            "-v", f"{self.work}:/w",
+            "wallfacer/keyroll:latest",
+            "wf-keyroll", "ceremony",
+            "--slh-root", slh_root, "--mldsa-root", mld_root,
+            "--slh-pub", slh_pub, "--mldsa-pub", mld_pub,
+            "-o", "",
+        ])
+        self.assertNotEqual(old_res.returncode, 0, f"ceremony succeeded with OpenSSL 3.0 stub: {old_res.stdout}")
+        self.assertIn("OpenSSL >= 3.5", old_res.stderr, f"expected OpenSSL >= 3.5 error: {old_res.stderr}")
 
         # Valid inputs succeed cleanly
         ok = self.docker_keyroll(

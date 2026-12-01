@@ -1118,12 +1118,17 @@ def _openssl_supports_pqc() -> bool:
 
 
 def _verify_self_signed_root_openssl(path: str) -> tuple:
-    """Cryptographically verify self-signature of a PQC root cert via OpenSSL 3.5+ when available."""
+    """Cryptographically verify self-signature of a PQC root cert via OpenSSL 3.5+ (-check_ss_sig).
+    Fails closed if OpenSSL >= 3.5 is missing or too old on PATH."""
     if not _openssl_supports_pqc():
-        return True, ""
+        return False, "OpenSSL >= 3.5 is required on PATH to verify PQC root self-signatures"
     env = {k: v for k, v in os.environ.items() if k not in ("OPENSSL_CONF", "OPENSSL_MODULES")}
     res = subprocess.run(
-        ["openssl", "verify", "-provider", "default", "-x509_strict", "-CAfile", path, path],
+        [
+            "openssl", "verify", "-provider", "default",
+            "-x509_strict", "-check_ss_sig",
+            "-CAfile", path, path,
+        ],
         env=env, capture_output=True, text=True, check=False, timeout=15,
     )
     if res.returncode != 0:

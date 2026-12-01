@@ -1190,6 +1190,11 @@ def validate_ceremony_input(path: str, role_name: str, expected_pem_label: str,
                 f"REFUSED: {role_name} ({path}) authorityKeyIdentifier does not match "
                 f"subjectKeyIdentifier; intermediate certificates cannot be recorded as cold roots"
             )
+        if not _openssl_supports_pqc():
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) cannot verify cryptographic self-signature: "
+                f"OpenSSL >= 3.5 is required on PATH"
+            )
         sig_ok, sig_err = _verify_self_signed_root_openssl(path)
         if not sig_ok:
             sys.exit(

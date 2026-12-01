@@ -86,12 +86,12 @@ for server in nginx apache; do
         tools "pqc-eval --format json --timeout 5 --ca /w/ca/trust/pqc-web-root.pem \
                  --slh-ca /w/ca/trust/pqc-slh-root.pem --slh-cross-cert /w/ca/trust/web-mldsa-int-by-slh.crt.pem \
                  --sni site.test edge:8443 > /w/eslh.json
-               python3 /t/assert_eval.py /w/eslh.json 'level=L3 [MULTI-FAMILY]' diversity=MULTI-FAMILY slh_verify=ok low_rank_warn=no &&
+               python3 /t/assert_eval.py /w/eslh.json 'level=L3 [MULTI-FAMILY-ROOT]' diversity=MULTI-FAMILY-ROOT slh_verify=ok low_rank_warn=no &&
                ip=\$(getent hosts edge | cut -d' ' -f1) &&
                OPENSSL_CONF=/k/profiles/client-pqc-strict.cnf curl -fsS -o /dev/null --cacert /w/ca/trust/pqc-slh-bundle.pem \
                  --resolve site.test:8443:\$ip https://site.test:8443/" \
-            && ok "pqc-only SLH-DSA cross-cert grades L3 [MULTI-FAMILY] and verifies strict curl against SLH-DSA root" \
-            || bad "pqc-only multi-family $server"
+            && ok "pqc-only SLH-DSA cross-cert grades L3 [MULTI-FAMILY-ROOT] and verifies strict curl against SLH-DSA root" \
+            || bad "pqc-only multi-family-root $server"
     fi
 
     sigalg_flag=""; [ $prof = pqc-only ] && sigalg_flag="--sigalgs mldsa87:mldsa65"

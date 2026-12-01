@@ -17,12 +17,13 @@
 #   pqc        ML-DSA signature algorithms + PQC groups (PQC client; includes mldsa44 probe to flag low rank)
 #
 # Readiness, Diversity & Rank Levels (Rev 2):
-#   L0 NO-PQC            no hybrid / PQC key exchange
-#   L1 PQC-KEX           hybrid key exchange, no PQC certificate chain
-#   L2 DUAL              hybrid key exchange, ML-DSA chain for PQC clients, classical chain for legacy clients
-#   L3 [LATTICE-ONLY]    PQC-only endpoint relying solely on structured module lattices (ML-KEM + ML-DSA)
-#   L3 [MULTI-FAMILY]    PQC-only endpoint backed by >=2 independent PQC families (e.g. FrodoKEM/HQC or SLH-DSA root)
-#   + [LOW-RANK-WARN]    appended whenever low-rank module lattices (ML-KEM-512 or ML-DSA-44) are accepted/served
+#   L0 NO-PQC               no hybrid / PQC key exchange
+#   L1 PQC-KEX              hybrid key exchange, no PQC certificate chain
+#   L2 DUAL                 hybrid key exchange, ML-DSA chain for PQC clients, classical chain for legacy clients
+#   L3 [LATTICE-ONLY]       PQC-only endpoint relying solely on structured module lattices (ML-KEM + ML-DSA)
+#   L3 [MULTI-FAMILY-ROOT]  PQC-only module-lattice session (ML-KEM + ML-DSA leaf/int) anchored by a verified SLH-DSA root (root-swap agility only, not dual-family session auth)
+#   L3 [MULTI-FAMILY]       PQC-only endpoint with >=2 independent PQC families active in the TLS session itself (e.g. FrodoKEM/HQC KEX + ML-DSA auth, or ML-KEM KEX + verified SLH-DSA leaf auth)
+#   + [LOW-RANK-WARN]       appended whenever low-rank module lattices (ML-KEM-512 or ML-DSA-44) are accepted/served
 
 set -uo pipefail
 
@@ -271,7 +272,11 @@ evaluate() {
     local default_gets="none"; [ "${d[0]}" = ok ] && default_gets="${d[5]}"
     local pqc_verify="-"
     if [ "$pqc_auth" != none ] && [ -n "$PQC_CA" ]; then
-        [ "${pq[4]}" = 0 ] && pqc_verify=ok || pqc_verify="error-${pq[4]}"
+        if [ "${pq[0]}" = ok ] && [[ ${pq[5]} == ML-DSA-* || ${pq[5]} == SLH-DSA-* ]]; then
+            [ "${pq[4]}" = 0 ] && pqc_verify=ok || pqc_verify="error-${pq[4]}"
+        elif [ "${d[0]}" = ok ] && [[ ${d[5]} == ML-DSA-* || ${d[5]} == SLH-DSA-* ]]; then
+            [ "${d[4]}" = 0 ] && pqc_verify=ok || pqc_verify="error-${d[4]}"
+        fi
     fi
     local legacy_verify="-"
     if [ "$legacy_auth" != none ]; then
@@ -287,15 +292,22 @@ evaluate() {
 
     local slh_verify="-"
     if [ "$pqc_auth" != none ] && [ -n "$SLH_CA" ] && [ -f "$pq_leaf" ]; then
-        local untrusted_file="$pq_chain"
-        [ -n "$SLH_CROSS" ] && untrusted_file="$SLH_CROSS"
-        if openssl verify -x509_strict -verify_hostname "$sni" -CAfile "$SLH_CA" -untrusted "$untrusted_file" "$pq_leaf" >/dev/null 2>&1; then
-            slh_verify=ok
-            all_chain_algs="${all_chain_algs}"$'\n'"$(chain_algs "$SLH_CA")"
-            [ -n "$SLH_CROSS" ] && all_chain_algs="${all_chain_algs}"$'\n'"$(chain_algs "$SLH_CROSS")"
-        else
-            slh_verify="fail"
-        fi
+        case "$(cert_pk "$SLH_CA")" in
+            SLH-DSA-*)
+                local untrusted_file="$pq_chain"
+                [ -n "$SLH_CROSS" ] && untrusted_file="$SLH_CROSS"
+                if openssl verify -x509_strict -verify_hostname "$sni" -CAfile "$SLH_CA" -untrusted "$untrusted_file" "$pq_leaf" >/dev/null 2>&1; then
+                    slh_verify=ok
+                    all_chain_algs="${all_chain_algs}"$'\n'"$(chain_algs "$SLH_CA")"
+                    [ -n "$SLH_CROSS" ] && all_chain_algs="${all_chain_algs}"$'\n'"$(chain_algs "$SLH_CROSS")"
+                else
+                    slh_verify="fail"
+                fi
+                ;;
+            *)
+                slh_verify="not-slh-ca"
+                ;;
+        esac
     elif [ "$pqc_verify" = ok ] && [ -n "$PQC_CA" ] && [ "$(cert_pk "$PQC_CA")" != "-" ]; then
         case "$(cert_pk "$PQC_CA")" in
             SLH-DSA-*) slh_verify=ok ;;
@@ -303,18 +315,23 @@ evaluate() {
     fi
 
     # Cryptographic family-diversity classification
-    local fam_lattice=no fam_hash=no fam_frodo=no fam_code=no
-    if [[ "$hybrid" == *MLKEM* ]] || [[ "${d[2]:-}" == *MLKEM* ]] || [[ "${pq[2]:-}" == *MLKEM* ]] || [[ "$pqc_auth" == ML-DSA-* ]] \
-       || printf '%s\n' "$all_chain_algs" | grep -q '^ML-DSA-'; then
+    # Never credit unverified SLH-DSA certificates appended to the wire chain.
+    # Distinguish session-level multi-family diversity (>=2 independent PQC families active in
+    # the live TLS handshake: KEX + verified leaf auth) from root-anchor agility (ML-KEM + ML-DSA
+    # session cross-certified under a verified SLH-DSA cold root).
+    local fam_lattice=no fam_hash_session=no fam_hash_root=no fam_frodo=no fam_code=no unverified_slh=no
+    if [[ "$hybrid" == *MLKEM* ]] || [[ "${d[2]:-}" == *MLKEM* ]] || [[ "${pq[2]:-}" == *MLKEM* ]] || [[ "$pqc_auth" == ML-DSA-* ]]; then
         fam_lattice=yes
     fi
+    if [[ "$pqc_auth" == SLH-DSA-* ]] && { [ "$pqc_verify" = ok ] || [ "$slh_verify" = ok ]; }; then
+        fam_hash_session=yes
+    fi
     if [ "$slh_verify" = ok ]; then
-        fam_hash=yes
-    elif printf '%s\n' "$all_chain_algs" | grep -q '^SLH-DSA-'; then
-        if [ -z "$PQC_CA" ] && [ -z "$SLH_CA" ]; then
-            fam_hash=yes
-        elif [ "$pqc_verify" = ok ]; then
-            fam_hash=yes
+        fam_hash_root=yes
+    fi
+    if [ "$fam_hash_session" = no ] && [ "$fam_hash_root" = no ]; then
+        if [[ "$pqc_auth" == SLH-DSA-* ]] || printf '%s\n' "$all_chain_algs" | grep -q '^SLH-DSA-'; then
+            unverified_slh=yes
         fi
     fi
     if [ "${#frodo_ok[@]}" -gt 0 ] || printf '%s\n' "${d[2]:-}" "${pq[2]:-}" "$hybrid" | grep -qiE 'frodo'; then
@@ -324,19 +341,26 @@ evaluate() {
         fam_code=yes
     fi
 
-    local fams=()
-    [ "$fam_lattice" = yes ] && fams+=("module-lattice")
-    [ "$fam_hash" = yes ] && fams+=("hash-based")
-    [ "$fam_frodo" = yes ] && fams+=("unstructured-lwe")
-    [ "$fam_code" = yes ] && fams+=("code-based")
-    local pqc_families="${fams[*]:-none}"; pqc_families=${pqc_families// /,}
+    local session_fams=()
+    [ "$fam_lattice" = yes ] && session_fams+=("module-lattice")
+    [ "$fam_hash_session" = yes ] && session_fams+=("hash-based")
+    [ "$fam_frodo" = yes ] && session_fams+=("unstructured-lwe")
+    [ "$fam_code" = yes ] && session_fams+=("code-based")
+
+    local display_fams=("${session_fams[@]}")
+    if [ "$fam_hash_root" = yes ] && [ "$fam_hash_session" = no ]; then
+        display_fams+=("hash-based-root")
+    fi
+    local pqc_families="${display_fams[*]:-none}"; pqc_families=${pqc_families// /,}
 
     local diversity="NONE"
-    if [ "${#fams[@]}" -ge 2 ]; then
+    if [ "${#session_fams[@]}" -ge 2 ]; then
         diversity="MULTI-FAMILY"
-    elif [ "${#fams[@]}" -eq 1 ] && [ "${fams[0]}" = "module-lattice" ]; then
+    elif [ "$fam_hash_root" = yes ] && [ "${#session_fams[@]}" -eq 1 ] && [ "${session_fams[0]}" = "module-lattice" ]; then
+        diversity="MULTI-FAMILY-ROOT"
+    elif [ "${#session_fams[@]}" -eq 1 ] && [ "${session_fams[0]}" = "module-lattice" ]; then
         diversity="LATTICE-ONLY"
-    elif [ "${#fams[@]}" -eq 1 ]; then
+    elif [ "${#session_fams[@]}" -eq 1 ]; then
         diversity="SINGLE-FAMILY"
     fi
 
@@ -365,11 +389,12 @@ evaluate() {
     elif [ "$pqc_auth" = none ]; then
         level="L1 PQC-KEX"
     elif [ "$legacy_auth" = none ]; then
-        if [ "$diversity" = "MULTI-FAMILY" ]; then
-            level="L3 [MULTI-FAMILY]"
-        else
-            level="L3 [LATTICE-ONLY]"
-        fi
+        case "$diversity" in
+            MULTI-FAMILY)      level="L3 [MULTI-FAMILY]" ;;
+            MULTI-FAMILY-ROOT) level="L3 [MULTI-FAMILY-ROOT]" ;;
+            SINGLE-FAMILY)     level="L3 [SINGLE-FAMILY]" ;;
+            *)                 level="L3 [LATTICE-ONLY]" ;;
+        esac
     else
         level="L2 DUAL"
     fi
@@ -385,13 +410,16 @@ evaluate() {
 
     local notes=()
     [ "$low_rank_warn" = yes ] && notes+=("[LOW-RANK-WARN] low-rank module-lattice deployment ($low_rank_csv)")
-    [[ "$level" == "L3 [LATTICE-ONLY]"* ]] && notes+=("single-family module-lattice concentration; cross-certify under SLH-DSA Cold Root A for L3 [MULTI-FAMILY]")
+    [[ "$level" == "L3 [MULTI-FAMILY-ROOT]"* ]] && notes+=("verified SLH-DSA root provides root-swap agility only; TLS session (KEX + leaf/int) remains module-lattice")
+    [[ "$level" == "L3 [LATTICE-ONLY]"* ]] && notes+=("single-family module-lattice concentration; add non-lattice KEX (FrodoKEM/HQC) or verified SLH-DSA leaf auth for L3 [MULTI-FAMILY], or cross-certify under SLH-DSA Cold Root A for L3 [MULTI-FAMILY-ROOT]")
+    [ "$unverified_slh" = yes ] && notes+=("unverified SLH-DSA certificate in chain ignored (pass --slh-ca / --ca to verify)")
     [ "$slh_verify" = fail ] && notes+=("SLH-DSA chain verification failed against --slh-ca")
+    [ "$slh_verify" = not-slh-ca ] && notes+=("--slh-ca certificate is not an SLH-DSA root")
     [ "$classic_kex" = yes ] && notes+=("classical-only key exchange accepted")
     [ "$tls12" = yes ] && notes+=("TLS 1.2 accepted (no hybrid groups there)")
     [ "$pqc_verify" != "-" ] && [ "$pqc_verify" != ok ] && notes+=("ML-DSA chain does not verify against --ca ($pqc_verify)")
     [ "$legacy_verify" != "-" ] && [ "$legacy_verify" != ok ] && notes+=("classical chain does not verify ($legacy_verify)")
-    [ "$pqc_auth" != none ] && [ -z "$PQC_CA" ] && [ -z "$SLH_CA" ] && notes+=("ML-DSA chain not verified, pass --ca / --slh-ca")
+    [ "$pqc_auth" != none ] && [ -z "$PQC_CA" ] && [ -z "$SLH_CA" ] && notes+=("PQC chain not verified, pass --ca / --slh-ca")
     [ "${pq[8]:-"-"}" != "-" ] && [ "${pq[8]}" -lt 7 ] 2>/dev/null && notes+=("ML-DSA leaf expires in ${pq[8]} days")
     [ "${lg[8]:-"-"}" != "-" ] && [ "${lg[8]}" -lt 7 ] 2>/dev/null && notes+=("classical leaf expires in ${lg[8]} days")
     [ "${pq[7]:-"-"}" != "-" ] && [ "${pq[7]}" -gt 16000 ] 2>/dev/null && notes+=("PQC handshake ${pq[7]} bytes read (above ~14 KB initial window)")

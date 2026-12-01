@@ -61,10 +61,10 @@ Environment: `PQC_CERT_ROOT`, `PQC_BACKUP_ROOT`, `PQC_PROFILES_FILE`.
 
 | Field | Meaning |
 | --- | --- |
-| `level` | `L0 NO-PQC`, `L1 PQC-KEX`, `L2 DUAL`, `L3 [LATTICE-ONLY]`, `L3 [MULTI-FAMILY]`, optional `[LOW-RANK-WARN]`, `ERR unreachable` |
+| `level` | `L0 NO-PQC`, `L1 PQC-KEX`, `L2 DUAL`, `L3 [LATTICE-ONLY]`, `L3 [MULTI-FAMILY-ROOT]` (verified SLH-DSA root agility over ML-KEM/ML-DSA session), `L3 [MULTI-FAMILY]` (≥ 2 PQC families active in the TLS session itself), optional `[LOW-RANK-WARN]`, `ERR unreachable` |
 | `profile` | Inferred: `compat`, `pqc-first`, `pqc-only` |
-| `diversity` | `NONE`, `LATTICE-ONLY`, `SINGLE-FAMILY`, `MULTI-FAMILY` |
-| `pqc_families` | Active PQC families (`module-lattice`, `hash-based`, `unstructured-lwe`, `code-based`) |
+| `diversity` | `NONE`, `LATTICE-ONLY`, `SINGLE-FAMILY`, `MULTI-FAMILY-ROOT`, `MULTI-FAMILY` |
+| `pqc_families` | Verified/negotiated PQC families (`module-lattice`, `hash-based`, `hash-based-root`, `unstructured-lwe`, `code-based`; unverified `SLH-DSA` certs are ignored) |
 | `low_rank_warn` | `yes` when `ML-KEM-512` ($k=2$) or `ML-DSA-44` ($k=4$) is accepted/served, else `no` |
 | `hybrid_groups` | Hybrid / PQC groups the server accepted, each tested alone |
 | `classical_kex_accepted` | TLS 1.3 with classical groups only succeeded |

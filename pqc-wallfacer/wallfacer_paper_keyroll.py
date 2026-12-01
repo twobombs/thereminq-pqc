@@ -199,8 +199,10 @@ def parse_spki_algorithm(der: bytes) -> str:
     return PEM_PQC_OID_MAP.get(oid_tlv, "")
 
 
-def parse_x509_algorithms(der: bytes) -> tuple:
-    """Strictly parse X.509 Certificate DER -> (subject_pk_alg, outer_sig_alg)."""
+def parse_x509_info(der: bytes) -> dict:
+    """Strictly parse X.509 Certificate DER and extract PQC algorithms plus root-CA
+    structural properties (issuer == subject, basicConstraints CA:TRUE, keyUsage
+    keyCertSign, SKI, and AKI keyIdentifier)."""
     tag, cert_val, end = _der_read_tlv(der, 0)
     if tag != 0x30 or end != len(der):
         raise ValueError("X.509 certificate is not a single DER SEQUENCE")
@@ -211,16 +213,16 @@ def parse_x509_algorithms(der: bytes) -> tuple:
         raise ValueError("malformed X.509 Certificate top-level structure")
     outer_sig_oid = _der_alg_id_oid_tlv(sigalg_val)
 
-    # Walk tbsCertificate: [0] version?, serialNumber, signature, issuer, validity, subject, spki
+    # Walk tbsCertificate: [0] version?, serialNumber, signature, issuer, validity, subject, spki, [1..3]?
     p = 0
     t, _, nxt = _der_read_tlv(tbs_val, p)
     if t == 0xA0:  # optional explicit version
         p = nxt
     t_ser, _, p = _der_read_tlv(tbs_val, p)
     t_tsig, tsig_val, p = _der_read_tlv(tbs_val, p)
-    t_iss, _, p = _der_read_tlv(tbs_val, p)
+    t_iss, iss_val, p = _der_read_tlv(tbs_val, p)
     t_val, _, p = _der_read_tlv(tbs_val, p)
-    t_sub, _, p = _der_read_tlv(tbs_val, p)
+    t_sub, sub_val, p = _der_read_tlv(tbs_val, p)
     t_spki, spki_val, p = _der_read_tlv(tbs_val, p)
     if (t_ser, t_tsig, t_iss, t_val, t_sub, t_spki) != (0x02, 0x30, 0x30, 0x30, 0x30, 0x30):
         raise ValueError("malformed X.509 tbsCertificate fields")
@@ -231,7 +233,87 @@ def parse_x509_algorithms(der: bytes) -> tuple:
     if t_pkalg != 0x30:
         raise ValueError("X.509 subjectPublicKeyInfo missing AlgorithmIdentifier")
     spki_oid = _der_alg_id_oid_tlv(pkalg_val)
-    return PEM_PQC_OID_MAP.get(spki_oid, ""), PEM_PQC_OID_MAP.get(outer_sig_oid, "")
+
+    is_ca = False
+    has_key_usage = False
+    key_cert_sign = False
+    ski = None
+    aki = None
+
+    while p < len(tbs_val):
+        et, ev, p = _der_read_tlv(tbs_val, p)
+        if et in (0x81, 0x82):  # issuerUniqueID / subjectUniqueID
+            continue
+        if et != 0xA3:
+            raise ValueError(f"unexpected optional tag 0x{et:02x} in X.509 tbsCertificate")
+        seq_t, exts_val, seq_end = _der_read_tlv(ev, 0)
+        if seq_t != 0x30 or seq_end != len(ev):
+            raise ValueError("malformed X.509 extensions SEQUENCE")
+        ep = 0
+        while ep < len(exts_val):
+            xt, xv, ep = _der_read_tlv(exts_val, ep)
+            if xt != 0x30:
+                raise ValueError("malformed X.509 Extension SEQUENCE")
+            oid_t, oid_v, xpos = _der_read_tlv(xv, 0)
+            if oid_t != 0x06 or len(oid_v) >= 0x80:
+                raise ValueError("X.509 Extension missing OBJECT IDENTIFIER")
+            ext_oid = bytes((0x06, len(oid_v))) + oid_v
+            nt, nv, xpos = _der_read_tlv(xv, xpos)
+            if nt == 0x01:  # optional critical BOOLEAN
+                nt, nv, xpos = _der_read_tlv(xv, xpos)
+            if nt != 0x04 or xpos != len(xv):
+                raise ValueError("X.509 Extension missing extnValue OCTET STRING")
+
+            if ext_oid == b"\x06\x03\x55\x1d\x13":  # basicConstraints (2.5.29.19)
+                bc_t, bc_val, bc_end = _der_read_tlv(nv, 0)
+                if bc_t != 0x30 or bc_end != len(nv):
+                    raise ValueError("malformed basicConstraints extension")
+                if bc_val:
+                    bt, bv, _ = _der_read_tlv(bc_val, 0)
+                    if bt == 0x01 and len(bv) == 1 and bv[0] != 0:
+                        is_ca = True
+            elif ext_oid == b"\x06\x03\x55\x1d\x0f":  # keyUsage (2.5.29.15)
+                has_key_usage = True
+                ku_t, ku_val, ku_end = _der_read_tlv(nv, 0)
+                if ku_t != 0x03 or ku_end != len(nv) or len(ku_val) < 1:
+                    raise ValueError("malformed keyUsage extension")
+                unused = ku_val[0]
+                if unused > 7:
+                    raise ValueError("malformed keyUsage BIT STRING")
+                total_bits = (len(ku_val) - 1) * 8 - unused
+                if len(ku_val) >= 2 and total_bits >= 6 and (ku_val[1] & 0x04):
+                    key_cert_sign = True
+            elif ext_oid == b"\x06\x03\x55\x1d\x0e":  # subjectKeyIdentifier (2.5.29.14)
+                ski_t, ski_val, ski_end = _der_read_tlv(nv, 0)
+                if ski_t != 0x04 or ski_end != len(nv):
+                    raise ValueError("malformed subjectKeyIdentifier extension")
+                ski = ski_val
+            elif ext_oid == b"\x06\x03\x55\x1d\x23":  # authorityKeyIdentifier (2.5.29.35)
+                aki_t, aki_seq, aki_end = _der_read_tlv(nv, 0)
+                if aki_t != 0x30 or aki_end != len(nv):
+                    raise ValueError("malformed authorityKeyIdentifier extension")
+                ap = 0
+                while ap < len(aki_seq):
+                    at, av, ap = _der_read_tlv(aki_seq, ap)
+                    if at == 0x80:  # [0] IMPLICIT KeyIdentifier
+                        aki = av
+
+    return {
+        "subject_alg": PEM_PQC_OID_MAP.get(spki_oid, ""),
+        "sig_alg": PEM_PQC_OID_MAP.get(outer_sig_oid, ""),
+        "is_self_issued": iss_val == sub_val,
+        "is_ca": is_ca,
+        "has_key_usage": has_key_usage,
+        "key_cert_sign": key_cert_sign,
+        "ski": ski,
+        "aki": aki,
+    }
+
+
+def parse_x509_algorithms(der: bytes) -> tuple:
+    """Strictly parse X.509 Certificate DER -> (subject_pk_alg, outer_sig_alg)."""
+    info = parse_x509_info(der)
+    return info["subject_alg"], info["sig_alg"]
 
 
 def _pem_pqc_alg(data: bytes, is_cert: bool = False) -> str:
@@ -1010,10 +1092,50 @@ def write_ceremony_pdf(path: str, record: dict, qr_items: list, ecc: str,
     return pages
 
 
+def _openssl_supports_pqc() -> bool:
+    """Return True if an OpenSSL >= 3.5 binary is available on PATH."""
+    if not shutil.which("openssl"):
+        return False
+    env = {k: v for k, v in os.environ.items() if k not in ("OPENSSL_CONF", "OPENSSL_MODULES")}
+    try:
+        res = subprocess.run(
+            ["openssl", "version"], env=env, capture_output=True, text=True, check=False, timeout=5
+        )
+    except Exception:
+        return False
+    if res.returncode != 0:
+        return False
+    parts = res.stdout.strip().split()
+    if len(parts) < 2:
+        return False
+    ver = parts[1].split(".")
+    try:
+        major = int(ver[0])
+        minor = int("".join(ch for ch in ver[1] if ch.isdigit()))
+    except (IndexError, ValueError):
+        return False
+    return (major, minor) >= (3, 5)
+
+
+def _verify_self_signed_root_openssl(path: str) -> tuple:
+    """Cryptographically verify self-signature of a PQC root cert via OpenSSL 3.5+ when available."""
+    if not _openssl_supports_pqc():
+        return True, ""
+    env = {k: v for k, v in os.environ.items() if k not in ("OPENSSL_CONF", "OPENSSL_MODULES")}
+    res = subprocess.run(
+        ["openssl", "verify", "-provider", "default", "-x509_strict", "-CAfile", path, path],
+        env=env, capture_output=True, text=True, check=False, timeout=15,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip().splitlines()
+        return False, detail[-1] if detail else f"openssl verify exit {res.returncode}"
+    return True, ""
+
+
 def validate_ceremony_input(path: str, role_name: str, expected_pem_label: str,
                             expected_alg: str) -> tuple:
-    """Strictly validate PEM block type, ASN.1 DER structure, and exact PQC algorithm OID
-    for a dual-family ceremony input. Returns (raw_bytes, der_bytes, label, scope)."""
+    """Strictly validate PEM block type, ASN.1 DER structure, root-CA constraints, and exact
+    PQC algorithm OID for a dual-family ceremony input. Returns (raw_bytes, der_bytes, label, scope)."""
     with open(path, "rb") as fh:
         raw = fh.read()
     if not raw:
@@ -1033,14 +1155,41 @@ def validate_ceremony_input(path: str, role_name: str, expected_pem_label: str,
 
     if expected_pem_label == "CERTIFICATE":
         try:
-            subj_alg, sig_alg = parse_x509_algorithms(der)
+            info = parse_x509_info(der)
         except ValueError as exc:
             sys.exit(f"REFUSED: {role_name} ({path}) has invalid X.509 DER: {exc}")
+        subj_alg, sig_alg = info["subject_alg"], info["sig_alg"]
         if subj_alg != expected_alg or sig_alg != expected_alg:
             sys.exit(
                 f"REFUSED: {role_name} ({path}) algorithm mismatch "
                 f"(got key='{subj_alg or 'unknown'}', sig='{sig_alg or 'unknown'}', "
                 f"expected self-signed '{expected_alg}')"
+            )
+        if not info["is_self_issued"]:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) is not self-issued (issuer != subject); "
+                f"intermediate or leaf certificates cannot be recorded as cold roots"
+            )
+        if not info["is_ca"]:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) lacks basicConstraints CA:TRUE; "
+                f"end-entity certificates cannot be recorded as cold roots"
+            )
+        if info["has_key_usage"] and not info["key_cert_sign"]:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) keyUsage lacks keyCertSign; "
+                f"not a valid CA root certificate"
+            )
+        if info["aki"] is not None and info["ski"] is not None and info["aki"] != info["ski"]:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) authorityKeyIdentifier does not match "
+                f"subjectKeyIdentifier; intermediate certificates cannot be recorded as cold roots"
+            )
+        sig_ok, sig_err = _verify_self_signed_root_openssl(path)
+        if not sig_ok:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) failed cryptographic self-signature check "
+                f"(not a self-signed root): {sig_err}"
             )
         scope = "X.509 DER"
     elif expected_pem_label == "PUBLIC KEY":

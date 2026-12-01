@@ -56,9 +56,12 @@ In `compat`, a client gets the ML-DSA chain only when it offers ML-DSA and nothi
 | `L0 NO-PQC` | No hybrid / PQC key exchange accepted |
 | `L1 PQC-KEX` | Hybrid key exchange, no PQC certificate chain |
 | `L2 DUAL` | Hybrid key exchange, ML-DSA chain for PQC clients, classical chain for the rest |
-| `L3 [LATTICE-ONLY]` | PQC-only endpoint relying on structured module lattices (`ML-KEM` + `ML-DSA`) without hash-based / non-module-lattice diversity |
-| `L3 [MULTI-FAMILY]` | PQC-only endpoint verified across ≥ 2 independent PQC families (e.g. cross-certified `SLH-DSA-SHA2-256s` Cold Root A or `FrodoKEM-1344` KEX) |
+| `L3 [LATTICE-ONLY]` | PQC-only endpoint relying on structured module lattices (`ML-KEM` + `ML-DSA`) without verified hash-based / non-module-lattice diversity |
+| `L3 [MULTI-FAMILY-ROOT]` | PQC-only module-lattice session (`ML-KEM` + `ML-DSA` leaf/intermediate) anchored by a verified `SLH-DSA-SHA2-256s` Cold Root A — provides root-swap agility only, not dual-family session authentication |
+| `L3 [MULTI-FAMILY]` | PQC-only endpoint with ≥ 2 independent PQC families active in the TLS session itself (e.g. `FrodoKEM-1344` / `HQC-5` KEX with `ML-DSA-87` auth, or `ML-KEM` KEX with verified `SLH-DSA` leaf auth) |
 | `[LOW-RANK-WARN]` | Appended whenever low-rank module-lattice primitives (`ML-KEM-512` $k=2$ or `ML-DSA-44` $k=4$) are accepted or served |
+
+Unverified `SLH-DSA` certificates sent on the wire without a matching pinned `--slh-ca` / `--ca` are never credited toward `L3 [MULTI-FAMILY-ROOT]` or `L3 [MULTI-FAMILY]`.
 
 OpenSSL 3.5 puts X25519MLKEM768 in its default groups, so a server reaches L1 by running on OpenSSL 3.5 unless its config pins classical groups (`ssl_ecdh_curve X25519:prime256v1`, `SSLOpenSSLConfCmd Curves ...`). `pqc-webconf inventory` flags those pins.
 
@@ -109,7 +112,7 @@ kubectl apply -k k8s/overlays/example
 | Suite | Checks | Covers | Result |
 | --- | --- | --- | --- |
 | `webconf-e2e.sh` (nginx + Apache host) | 57 | Cross-certified dual-root `pqc-ca` issuance (`ML-DSA-87` leaves + `SLH-DSA-SHA2-256s` cross-chains), `ML-DSA-44` prohibition, `<=30d` leaf cap, `pqc-eval` `[LOW-RANK-WARN]` detection on `ML-DSA-44` + `ML-KEM-512`, inventory, CSR emission, dry run, all 3 profiles on 4 nginx servers and 3 Apache vhosts, certbot snippets, pinned classical groups, inherited certs, continuation lines, idempotent re-run, profile switch, remove, byte-exact rollback chain, auto-restore on failed config test | pass |
-| `edge-e2e.sh` (both edge images) | 36 | Independent `openssl verify -x509_strict -verify_hostname` against both `SLH-DSA-SHA2-256s` Cold Root A and `ML-DSA-87` Bridge Root B, `L3 [LATTICE-ONLY]` vs `L3 [MULTI-FAMILY]` grading, strict curl against `SLH-DSA` root bundle, all 3 profiles, 2 SNI sites, read-only rootfs, no capabilities, uid 33, headers, 421/301, ML-DSA-87 certificate rotation without restart | pass |
+| `edge-e2e.sh` (both edge images) | 36 | Independent `openssl verify -x509_strict -verify_hostname` against both `SLH-DSA-SHA2-256s` Cold Root A and `ML-DSA-87` Bridge Root B, `L3 [LATTICE-ONLY]` vs `L3 [MULTI-FAMILY-ROOT]` grading, strict curl against `SLH-DSA` root bundle, all 3 profiles, 2 SNI sites, read-only rootfs, no capabilities, uid 33, headers, 421/301, ML-DSA-87 certificate rotation without restart | pass |
 | `chromium-e2e.sh` (Chromium 156) | 18 | Both edges x 3 profiles x root sets (classical, `ML-DSA-87` PQC, both) delivered by `CACertificates` policy with `ML-DSA-87` ($k=8$) leaves; page load and negotiated `X25519MLKEM768` group | pass |
 | `k8s-offline.sh` + `validate_k8s.py` | 8 + 25 | `pqc-k8s` against a stub `kubectl`, `ML-DSA-87` secret round trip, manifest structure, restricted Pod Security, dual-stack Service, sites patch merge | pass |
 | Live cluster | not run | kustomize build, LoadBalancer, NetworkPolicy, re-encrypt into a real controller | needs a cluster |

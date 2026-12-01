@@ -70,7 +70,10 @@ services:
       WF_TLS_KEX_PROFILE: ${WF_TLS_KEX_PROFILE:-mlkem1024}
       WF_ENABLE_OQS_PROVIDER: ${WF_ENABLE_OQS_PROVIDER:-0}
     volumes:
-      - ./runtime/policy.json:/etc/wallfacer/policy.json:ro  # GATE-04 allow-list
+      - ./runtime/policy.json:/etc/wallfacer/policy.json:ro                # GATE-04 allow-list
+      - ./runtime/policy.json.wfsig2:/etc/wallfacer/policy.json.wfsig2:ro  # dual-family --role config signature
+      - ./runtime/trust/artifact-slh.pub.pem:/trust/artifact-slh.pub.pem:ro
+      - ./runtime/trust/artifact-mldsa.pub.pem:/trust/artifact-mldsa.pub.pem:ro
     mem_limit: 2g
     cpus: 2
 

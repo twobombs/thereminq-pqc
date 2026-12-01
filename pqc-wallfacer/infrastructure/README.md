@@ -10,7 +10,7 @@ Container images for the first build phases of the Wallfacer requirements (roots
 | `wallfacer/pki` | Offline CA (`wf-ca`, `SLH-DSA-SHA2-256s` sole enclave cold root, `ML-KEM-1024`) and dual-family signer (`wf-sign` v2: `SLH-DSA-SHA2-256s` + `ML-DSA-87`) | base | none | PKI-02..09, PRV-01..04, MSH-05, Rev 2 |
 | `wallfacer/keyroll` | Offline paper QR key-roll & dual-family ceremony (`wf-keyroll`) — radio/IP alternative for PQC private & public keys and cold root fingerprints | base + Python 3 venv (`segno`, `reportlab`, `zxing-cpp`, `cryptography`) | none | MSH-04, OOB key relay, Rev 2 |
 | `wallfacer/gateway` | WireGuard + Rosenpass, nftables default drop, PSK hold-down, dual-family bundle verify (`--role bundle`), paper-QR key verify | base + Rosenpass built from tag | host | NET-01..09, MSH-01..06, MSH-12, Rev 2 |
-| `wallfacer/gatekeeper` | Allow-list, LLM firewall, Merlin on CPU, chat proxy, optional config `.wfsig2` check (`--role config`) | base + Python 3.13 venv | `agent_net`, `model_net` | GATE-01..08, FW-01..04, FW-08 |
+| `wallfacer/gatekeeper` | Allow-list, LLM firewall, Merlin on CPU, chat proxy, mandatory dual-family `policy.json` check (`--role config`) | base + Python 3.13 venv | `agent_net`, `model_net` | GATE-01..08, FW-01..04, FW-08, Rev 2 |
 | `wallfacer/inference` | llama.cpp server on Vulkan, fail-closed dual-family GGUF loader (`wf-verify --role gguf`) | base + llama.cpp built from tag | `model_net` | CMP-01, CMP-02, CMP-09, PRV-05, WF-02, Rev 2 |
 | `wallfacer/ui` | ThereminQ Jupyter desktop: noVNC, Jupyter, VS Code, PyQrack | `twobombs/thereminq-tensors:jupyter` by digest | `ui_int` | CMP-01, CMP-03, CMP-07 |
 | `wallfacer/ui-door` | socat relay publishing UI ports on the WireGuard address only | base + socat | `ui_pub`, `ui_int` | NET-01, NET-02 |
@@ -42,11 +42,11 @@ Container images for the first build phases of the Wallfacer requirements (roots
 | `pki/` | `root/` (`SLH-DSA-SHA2-256s` Cold Root A), `root-mldsa/` (`ML-DSA-87` Bridge Root B), `tls/` (pure `SLH-DSA-SHA2-256s` Enclave Int CA), `web/`, `keys/` | pki, keyroll (offline host only) |
 | `keyroll/` | Printable A4 QR PDFs, ceremony sheets, scanned PNGs, or frame dumps (`WFK1`) | keyroll (offline host only) |
 | `trust/overlay-slh.pub.pem`, `trust/overlay-mldsa.pub.pem` | Dual-family (`SLH-DSA-SHA2-256s` + `ML-DSA-87`) public keys verifying peer bundles | gateway (`:ro`) |
-| `trust/artifact-slh.pub.pem`, `trust/artifact-mldsa.pub.pem` | Dual-family (`SLH-DSA-SHA2-256s` + `ML-DSA-87`) public keys verifying GGUF models & containers | inference (`:ro`) |
+| `trust/artifact-slh.pub.pem`, `trust/artifact-mldsa.pub.pem` | Dual-family (`SLH-DSA-SHA2-256s` + `ML-DSA-87`) public keys verifying GGUF models, containers & gatekeeper `policy.json` | inference (`:ro`), gatekeeper (`:ro`) |
 | `bundle/` | `SERIAL`, `peers.conf`, `peers/<name>/`, `MANIFEST.wfsig2` | gateway (`:ro`) |
 | `secret/rosenpass/` | This node's `rp genkey` output, or paper-QR decoded `pqsk` (+ optional `pqsk.sha3_256`) | gateway (`:ro`), keyroll (offline) |
 | `models/current/` | One `.gguf`, `model.meta`, optional `chat_template.jinja`, `MANIFEST.wfsig2` | inference (`:ro`) |
-| `policy.json` | Gatekeeper allow-list (`gatekeeper/policy.example.json` as template; optional `policy.json.wfsig2`) | gatekeeper (`:ro`) |
+| `policy.json`, `policy.json.wfsig2` | Gatekeeper allow-list (`gatekeeper/policy.example.json` as template), mandatory `wf-sign --role config` signature | gatekeeper (`:ro`) |
 | `secret/jupyter_token` | ≥ 32 characters, e.g. `openssl rand -hex 32` | ui (compose secret) |
 | `secret/vnc_password` | ≥ 8 characters, not `00000000` | ui (compose secret) |
 | `ui/work/` | Notebooks and results that survive restarts | ui at `/notebooks/work` |

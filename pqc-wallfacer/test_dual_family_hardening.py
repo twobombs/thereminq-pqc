@@ -2,7 +2,7 @@
 """End-to-end verification suite for Wallfacer Dual-Family PQC Hardening (Rev 2).
 
 Covers all 4 phases of the Rev 2 Phased Rollout & Verification Plan plus dedicated
-regression tests for Review Defects 1 through 6:
+regression tests for Review Findings 1 through 8:
   - Defect 1: Extra unsigned files (including sub/MANIFEST.wfsig2) refused by wf-verify.
   - Defect 2: Per-file sidecar mode refused by inference-entrypoint.sh; model.meta,
               chat_template.jinja, and file-set cryptographically bound in MANIFEST.wfsig2.
@@ -11,11 +11,18 @@ regression tests for Review Defects 1 through 6:
               oqs-provider handshake + wf-tls-policy + pqc-eval multi-family detection.
   - Defect 4: All-digit filenames (e.g. 9 and 10) sign and verify cleanly via LC_ALL=C
               text comparison in awk.
-  - Defect 5: wf-keyroll ceremony enforces exact PEM types and PQC algorithm OIDs,
-              refusing swapped roots, swapped keys, downgrades, and cross-signed intermediates.
+  - Defect 5: wf-keyroll ceremony enforces exact PEM types, PQC algorithm OIDs, self-issued
+              root-CA constraints (issuer == subject, CA:TRUE, keyCertSign, AKI == SKI), and
+              self-signature — refusing swaps, intermediates (incl. SLH-DSA tls/int.crt and
+              same-CN intermediates), non-CA leaves, downgrades, and private keys.
   - Defect 6: Unified canonical DER SHA3-256 fingerprints (SPKI DER for public keys,
               X.509 DER for root certificates, CRLF-invariant) matching bit-for-bit across
               wf-sign/wf-verify manifests, wf-ca, pqc-ca trust, and wf-keyroll.
+  - Item 7:   pqc-eval ignores unverified SLH-DSA certs appended to the wire chain, refuses
+              non-SLH roots passed to --slh-ca, and distinguishes L3 [MULTI-FAMILY-ROOT]
+              (verified SLH-DSA root agility) from session-level L3 [MULTI-FAMILY].
+  - Item 8:   gatekeeper-entrypoint.sh unconditionally verifies policy.json (--role config)
+              and compose.yaml mounts policy.json.wfsig2 and /trust/artifact-{slh,mldsa}.pub.pem.
 """
 
 import json
@@ -572,23 +579,47 @@ wf-verify --role bundle --policy hash-only \
         self.assertEqual(res.returncode, 0, f"Defect 4 test failed:\n{res.stdout}\n{res.stderr}")
 
     def test_defect5_ceremony_enforces_exact_algorithms_and_rejects_swaps(self):
-        """Defect 5 Fix: wf-keyroll ceremony validates exact PEM block types and ASN.1 DER
-        PQC algorithm OIDs, refusing swapped roots, swapped keys, wrong PEM types, downgraded
-        algorithms, cross-signed intermediates, and private keys."""
+        """Defect 5 Fix (incl. root-CA invariant): wf-keyroll ceremony validates exact PEM block
+        types, ASN.1 DER PQC algorithm OIDs, self-issued root-CA constraints (issuer == subject,
+        basicConstraints CA:TRUE, keyUsage keyCertSign, AKI == SKI), and self-signature — refusing
+        swapped roots/keys, intermediates (incl. SLH-DSA tls/int.crt and same-CN intermediates),
+        self-signed non-CA leaves, wrong PEM types, downgrades, and private keys."""
         pki_res = self.docker_pki(r"""
 export WF_PKI=/w/pki
 wf-ca init-root "Cold Root A SLH"
 wf-ca init-bridge-root "Cold Root B MLDSA"
+wf-ca init-tls "Enclave SLH Int CA"
 wf-ca signing-key artifact
 
-# Also create ML-DSA-65 pubkey (downgrade) and a cross-signed ML-DSA-87 intermediate (signed by SLH-DSA)
+# Downgraded ML-DSA-65 pubkey
 openssl genpkey -provider default -algorithm ML-DSA-65 -out /w/mldsa65.key
 openssl pkey -provider default -in /w/mldsa65.key -pubout -out /w/mldsa65.pub.pem
 
+# Cross-signed ML-DSA-87 web intermediate (produces both -by-slh and -by-mldsa)
 openssl genpkey -provider default -algorithm ML-DSA-87 -out /w/web-int.key
 openssl req -provider default -new -key /w/web-int.key -subj "/CN=Web Int" -out /w/web-int.csr
 wf-ca cross-sign-web-int /w/web-int.csr /w/web --permit-dns example.org
-chmod -R a+rX /w/pki /w/web /w/mldsa65.pub.pem
+
+# Self-signed SLH-DSA non-CA end-entity leaf (issuer == subject, alg == SLH-DSA, but CA:FALSE)
+openssl genpkey -provider default -algorithm SLH-DSA-SHA2-256s -out /w/slh-leaf.key
+openssl req -provider default -x509 -new -key /w/slh-leaf.key -subj "/CN=Self Signed SLH Leaf" -days 30 \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -out /w/slh-leaf.crt
+
+# Same-CN SLH-DSA intermediate signed by Cold Root A (issuer == subject AND CA:TRUE, but signed by different key!)
+openssl genpkey -provider default -algorithm SLH-DSA-SHA2-256s -out /w/samecn-int.key
+openssl req -provider default -new -key /w/samecn-int.key -subj "/CN=Cold Root A SLH" -out /w/samecn-int.csr
+cat > /w/samecn.ext <<'EOF'
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+EOF
+openssl x509 -provider default -req -in /w/samecn-int.csr \
+  -CA /w/pki/root/root.crt -CAkey /w/pki/root/root.key -CAcreateserial \
+  -days 30 -extfile /w/samecn.ext -out /w/samecn-int.crt
+
+chmod -R a+rX /w/pki /w/web /w/mldsa65.pub.pem /w/slh-leaf.crt /w/samecn-int.crt
 """)
         self.assertEqual(pki_res.returncode, 0, pki_res.stderr)
 
@@ -603,6 +634,10 @@ chmod -R a+rX /w/pki /w/web /w/mldsa65.pub.pem
             ("pubkey passed as slh root", slh_pub, mld_root, slh_pub, mld_pub),
             ("cert passed as mldsa pubkey", slh_root, mld_root, slh_pub, mld_root),
             ("downgraded ML-DSA-65 pubkey", slh_root, mld_root, slh_pub, "/w/mldsa65.pub.pem"),
+            ("SLH-DSA Enclave Int CA passed as Cold Root A", "/w/pki/tls/int.crt", mld_root, slh_pub, mld_pub),
+            ("self-signed SLH-DSA non-CA leaf passed as Cold Root A", "/w/slh-leaf.crt", mld_root, slh_pub, mld_pub),
+            ("same-CN SLH-DSA intermediate passed as Cold Root A", "/w/samecn-int.crt", mld_root, slh_pub, mld_pub),
+            ("ML-DSA int signed by ML-DSA passed as Cold Root B", slh_root, "/w/web/web-mldsa-int-by-mldsa.crt.pem", slh_pub, mld_pub),
             ("cross-signed int passed as ML-DSA root", slh_root, "/w/web/web-mldsa-int-by-slh.crt.pem", slh_pub, mld_pub),
             ("private key passed as slh pubkey", slh_root, mld_root, "/w/pki/keys/artifact-slh.key", mld_pub),
         ]
@@ -828,6 +863,157 @@ chmod -R a+rX /w/pki /w/web
             (self.work / "rebuilt-mldsa.pub.pem").read_bytes(),
             (self.work / "pki" / "keys" / "artifact-mldsa.pub.pem").read_bytes(),
         )
+
+    def test_item7_pqc_eval_ignores_unverified_slh_and_distinguishes_root_agility(self):
+        """Item 7 Fix: pqc-eval MUST NOT credit an unverified SLH-DSA certificate appended to the
+        wire chain (with or without --ca), refuses non-SLH roots passed to --slh-ca, and grades
+        verified SLH-DSA cross-certification over a module-lattice session as L3 [MULTI-FAMILY-ROOT]
+        rather than session-level L3 [MULTI-FAMILY]."""
+        res = self.docker_pki(r"""
+export PQC_CA_DIR=/w/pqcca
+/k/bin/pqc-ca init-root "Item7 Web Root" >/dev/null 2>&1
+/k/bin/pqc-ca init-int "Item7 Web Int" --permit-dns item7.test >/dev/null 2>&1
+/k/bin/pqc-ca issue site item7.test --out /w/leaves >/dev/null 2>&1
+
+# Create a rogue self-signed SLH-DSA-SHA2-256s certificate and append it to the server chain
+openssl genpkey -provider default -algorithm SLH-DSA-SHA2-256s -out /w/rogue-slh.key
+openssl req -provider default -x509 -new -key /w/rogue-slh.key -subj "/CN=Rogue SLH Spoof" -days 7 \
+  -addext "basicConstraints=critical,CA:TRUE" -out /w/rogue-slh.crt
+cat /w/leaves/site/chain.pem /w/rogue-slh.crt > /w/extra-chain.pem
+
+# Start a PQC-only TLS 1.3 s_server serving the ML-DSA leaf + int + appended rogue SLH-DSA cert
+env -u OPENSSL_CONF openssl s_server -accept 19449 \
+  -cert /w/leaves/site/cert.pem -cert_chain /w/extra-chain.pem -key /w/leaves/site/privkey.pem \
+  -groups X25519MLKEM768:SecP384r1MLKEM1024 -tls1_3 -www -quiet &
+SPID=$!
+trap 'kill $SPID 2>/dev/null || true' EXIT
+sleep 1
+
+# 1. No CA passed: appended unverified SLH-DSA cert MUST be ignored -> L3 [LATTICE-ONLY]
+/k/bin/pqc-eval --format json --timeout 5 --sni item7.test 127.0.0.1:19449 > /w/eval_noca.json
+grep -q '"level":"L3 \[LATTICE-ONLY\]"' /w/eval_noca.json
+grep -q '"diversity":"LATTICE-ONLY"' /w/eval_noca.json
+grep -q '"pqc_families":"module-lattice"' /w/eval_noca.json
+grep -q 'unverified SLH-DSA certificate in chain ignored' /w/eval_noca.json
+
+# 2. Only ML-DSA Bridge Root B passed (--ca): appended rogue SLH-DSA cert STILL MUST be ignored
+/k/bin/pqc-eval --format json --timeout 5 --ca /w/pqcca/trust/pqc-web-root.pem \
+  --sni item7.test 127.0.0.1:19449 > /w/eval_mldca.json
+grep -q '"level":"L3 \[LATTICE-ONLY\]"' /w/eval_mldca.json
+grep -q '"diversity":"LATTICE-ONLY"' /w/eval_mldca.json
+grep -q '"pqc_verify":"ok"' /w/eval_mldca.json
+grep -q 'unverified SLH-DSA certificate in chain ignored' /w/eval_mldca.json
+
+# 3. Passing ML-DSA root as --slh-ca MUST be flagged not-slh-ca and stay L3 [LATTICE-ONLY]
+/k/bin/pqc-eval --format json --timeout 5 --ca /w/pqcca/trust/pqc-web-root.pem \
+  --slh-ca /w/pqcca/trust/pqc-web-root.pem --sni item7.test 127.0.0.1:19449 > /w/eval_badslhca.json
+grep -q '"level":"L3 \[LATTICE-ONLY\]"' /w/eval_badslhca.json
+grep -q '"slh_verify":"not-slh-ca"' /w/eval_badslhca.json
+
+# 4. Passing real pinned SLH-DSA Cold Root A + cross-cert verifies root agility -> L3 [MULTI-FAMILY-ROOT]
+/k/bin/pqc-eval --format json --timeout 5 \
+  --ca /w/pqcca/trust/pqc-web-root.pem \
+  --slh-ca /w/pqcca/trust/pqc-slh-root.pem \
+  --slh-cross-cert /w/pqcca/trust/web-mldsa-int-by-slh.crt.pem \
+  --sni item7.test 127.0.0.1:19449 > /w/eval_slhroot.json
+grep -q '"level":"L3 \[MULTI-FAMILY-ROOT\]"' /w/eval_slhroot.json
+grep -q '"diversity":"MULTI-FAMILY-ROOT"' /w/eval_slhroot.json
+grep -q '"pqc_families":"module-lattice,hash-based-root"' /w/eval_slhroot.json
+grep -q '"slh_verify":"ok"' /w/eval_slhroot.json
+grep -q 'root-swap agility only' /w/eval_slhroot.json
+""", extra_args=["-v", f"{WEB_INGRESS}:/k:ro"])
+        self.assertEqual(res.returncode, 0, f"Item 7 test failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_item8_gatekeeper_requires_signed_policy_and_compose_mounts_trust(self):
+        """Item 8 Fix: compose.yaml mounts policy.json.wfsig2 and /trust/artifact-{slh,mldsa}.pub.pem
+        into gatekeeper, and gatekeeper-entrypoint.sh unconditionally requires a valid --role config
+        dual-family signature (deleting policy.json.wfsig2 fails closed)."""
+        compose_text = (INFRA / "compose.yaml").read_text()
+        gk_section = compose_text.split("  gatekeeper:\n", 1)[1].split("\n  inference:\n", 1)[0]
+        for expected_mount in (
+            "./runtime/policy.json:/etc/wallfacer/policy.json:ro",
+            "./runtime/policy.json.wfsig2:/etc/wallfacer/policy.json.wfsig2:ro",
+            "./runtime/trust/artifact-slh.pub.pem:/trust/artifact-slh.pub.pem:ro",
+            "./runtime/trust/artifact-mldsa.pub.pem:/trust/artifact-mldsa.pub.pem:ro",
+        ):
+            self.assertIn(expected_mount, gk_section, f"compose.yaml gatekeeper missing mount: {expected_mount}")
+
+        setup = self.docker_pki(r"""
+export WF_PKI=/w/pki
+wf-ca signing-key artifact
+mkdir -p /w/gk/good /w/gk/nosig /w/gk/tampered /w/gk/wrongrole /w/gk/hashonly /w/gk/merlin /w/gk/opt /w/gk/bin
+
+printf '{"tools":{}}\n' > /w/gk/good/policy.json
+cp /w/gk/good/policy.json /w/gk/nosig/policy.json
+cp /w/gk/good/policy.json /w/gk/tampered/policy.json
+cp /w/gk/good/policy.json /w/gk/wrongrole/policy.json
+cp /w/gk/good/policy.json /w/gk/hashonly/policy.json
+
+# Valid --role config signature
+wf-sign --role config /w/gk/good/policy.json /w/pki/keys/artifact-slh.key /w/pki/keys/artifact-mldsa.key
+
+# Tampered policy with original signature
+cp /w/gk/good/policy.json.wfsig2 /w/gk/tampered/policy.json.wfsig2
+printf '{"tools":{"evil":{}}}\n' > /w/gk/tampered/policy.json
+
+# Wrong role (--role gguf instead of --role config)
+wf-sign --role gguf /w/gk/wrongrole/policy.json /w/pki/keys/artifact-slh.key /w/pki/keys/artifact-mldsa.key
+
+# Corrupted ML-DSA signature for hash-only fallback verification
+awk '
+  /^-----BEGIN ML-DSA-87 SIGNATURE-----$/ { print; in_m=1; next }
+  in_m { print "AAAA" substr($0, 5); in_m=0; next }
+  { print }
+' /w/gk/good/policy.json.wfsig2 > /w/gk/hashonly/policy.json.wfsig2
+
+# Valid Merlin checkpoint stub + stub python3
+printf 'merlin-weights\n' > /w/gk/merlin/model.safetensors
+(cd /w/gk/merlin && sha256sum model.safetensors > EXPECTED.sha256)
+: > /w/gk/opt/gatekeeper.py
+cat > /w/gk/bin/python3 <<'EOF'
+#!/bin/sh
+echo "STUB_GATEKEEPER_OK $*"
+EOF
+chmod 0755 /w/gk/bin/python3
+cp /w/pki/keys/artifact-slh.pub.pem /w/artifact-slh.pub.pem
+cp /w/pki/keys/artifact-mldsa.pub.pem /w/artifact-mldsa.pub.pem
+chmod -R a+rX /w/gk /w/artifact-*.pub.pem
+""")
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+
+        def run_gk(case_dir, policy="dual-and"):
+            return run_cmd([
+                "docker", "run", "--rm", "--network", "none", "--read-only",
+                "--tmpfs", "/tmp:size=32m,mode=1777",
+                "-e", f"WF_VERIFY_POLICY={policy}",
+                "-e", "WF_MERLIN_DIR=/opt/merlin-model",
+                "-e", "PATH=/w/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "-v", f"{self.work / 'gk' / case_dir}:/etc/wallfacer:ro",
+                "-v", f"{self.work / 'gk' / 'merlin'}:/opt/merlin-model:ro",
+                "-v", f"{self.work / 'gk' / 'opt'}:/opt/gatekeeper:ro",
+                "-v", f"{self.work / 'gk' / 'bin'}:/w/bin:ro",
+                "-v", f"{self.work / 'artifact-slh.pub.pem'}:/trust/artifact-slh.pub.pem:ro",
+                "-v", f"{self.work / 'artifact-mldsa.pub.pem'}:/trust/artifact-mldsa.pub.pem:ro",
+                "-v", f"{INFRA / 'gatekeeper' / 'gatekeeper-entrypoint.sh'}:/usr/local/bin/gatekeeper-entrypoint.sh:ro",
+                "wallfacer/base:latest",
+                "/usr/local/bin/gatekeeper-entrypoint.sh",
+            ])
+
+        # Deleting policy.json.wfsig2, tampering policy.json, wrong role, or bad ML-DSA sig under dual-and MUST fail closed
+        for bad_case in ("nosig", "tampered", "wrongrole", "hashonly"):
+            r_bad = run_gk(bad_case, policy="dual-and")
+            self.assertNotEqual(r_bad.returncode, 0, f"gatekeeper accepted bad case '{bad_case}': {r_bad.stdout}")
+            self.assertIn("REFUSED", r_bad.stderr, f"gatekeeper bad case '{bad_case}' stderr: {r_bad.stderr}")
+
+        # Valid signed policy.json passes under dual-and
+        r_ok = run_gk("good", policy="dual-and")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("STUB_GATEKEEPER_OK", r_ok.stdout)
+
+        # Corrupted ML-DSA signature still passes under zero-resign hash-only emergency fallback
+        r_ho = run_gk("hashonly", policy="hash-only")
+        self.assertEqual(r_ho.returncode, 0, r_ho.stderr)
+        self.assertIn("STUB_GATEKEEPER_OK", r_ho.stdout)
 
 
 if __name__ == "__main__":

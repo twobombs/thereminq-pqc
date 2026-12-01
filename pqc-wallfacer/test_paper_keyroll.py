@@ -82,6 +82,26 @@ class KeyDetectionTests(unittest.TestCase):
         self.assertEqual(cls, "secret-key")
         self.assertIn("encrypted private key", lbl)
 
+    def test_canonical_der_fingerprint_line_ending_invariance(self):
+        # Construct valid ASN.1 SubjectPublicKeyInfo for SLH-DSA-SHA2-256s
+        oid = b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x18"
+        alg_id = b"\x30" + bytes([len(oid)]) + oid
+        bitstr = b"\x03\x05\x00\xde\xad\xbe\xef"
+        spki_der = b"\x30" + bytes([len(alg_id) + len(bitstr)]) + alg_id + bitstr
+        self.assertEqual(kr.parse_spki_algorithm(spki_der), "SLH-DSA-SHA2-256s")
+
+        b64 = base64.b64encode(spki_der).decode("ascii")
+        pem_lf = f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n".encode("ascii")
+        pem_crlf = f"-----BEGIN PUBLIC KEY-----\r\n{b64[:12]}\r\n{b64[12:]}\r\n-----END PUBLIC KEY-----\r\n\r\n".encode("ascii")
+
+        fp_lf, scope_lf = kr.canonical_fingerprint(pem_lf)
+        fp_crlf, scope_crlf = kr.canonical_fingerprint(pem_crlf)
+        self.assertEqual(scope_lf, "SPKI DER")
+        self.assertEqual(scope_crlf, "SPKI DER")
+        self.assertEqual(fp_lf, kr.fingerprint(spki_der))
+        self.assertEqual(fp_lf, fp_crlf)
+        self.assertNotEqual(fp_lf, kr.fingerprint(pem_lf))
+
 
 class SealingTests(unittest.TestCase):
     def test_seal_unseal_round_trip(self):

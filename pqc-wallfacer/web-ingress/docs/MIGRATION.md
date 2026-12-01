@@ -60,7 +60,7 @@ pqc-ca trust            # writes trust/pqc-web-root.pem and trust/FINGERPRINTS
 | Classical CSRs | refused | Only ML-DSA keys are signed |
 | SANs | copied from the CSR after validation | Not covered by the name constraints: refused |
 
-Fingerprint transport: print `FINGERPRINTS` and carry the SHA3-256 line out of band, or encode `pqc-web-root.pem` with `wf-keyroll encode` (public material: no `--allow-secret`, no `--seal`) and decode with `--expect <SHA3-256>`. The SHA3-256 line is taken over the PEM file, the same value `wf-ca fingerprint` and `wf-keyroll` print.
+Fingerprint transport: print `FINGERPRINTS` and carry the SHA3-256 line out of band, or encode `pqc-web-root.pem` / `pqc-slh-root.pem` with `wf-keyroll encode` (public material: no `--allow-secret`, no `--seal`) and decode with `--expect <SHA3-256>`. The SHA3-256 line is taken over the canonical X.509 DER bytes (invariant to PEM line endings), the same value `wf-ca fingerprint` and `wf-keyroll` print.
 
 ## 3. Root distribution
 

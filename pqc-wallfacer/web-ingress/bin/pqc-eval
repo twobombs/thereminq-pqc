@@ -8,18 +8,20 @@
 # Handshakes per target:
 #   default    OpenSSL 3.5 client defaults
 #   hybrid     one handshake per hybrid group (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024)
+#   frodo/hqc  oqs-provider 0.12.0 non-module-lattice groups (p521_frodo1344aes, frodo1344aes,
+#              p521_frodo1344shake, frodo1344shake, p521_hqc5, hqc5) when available in client OpenSSL
 #   lowrank    TLS 1.3 offering MLKEM512 only (detects low-rank k=2 module-lattice KEX)
 #   classic    TLS 1.3 offering classical groups only (is harvest-now key exchange still accepted?)
 #   tls12      TLS 1.2 (no hybrid groups exist there)
 #   legacy     classical signature algorithms only (browser-like authentication)
-#   pqc        ML-DSA signature algorithms + hybrid groups (PQC client; includes mldsa44 probe to flag low rank)
+#   pqc        ML-DSA signature algorithms + PQC groups (PQC client; includes mldsa44 probe to flag low rank)
 #
 # Readiness, Diversity & Rank Levels (Rev 2):
 #   L0 NO-PQC            no hybrid / PQC key exchange
 #   L1 PQC-KEX           hybrid key exchange, no PQC certificate chain
 #   L2 DUAL              hybrid key exchange, ML-DSA chain for PQC clients, classical chain for legacy clients
 #   L3 [LATTICE-ONLY]    PQC-only endpoint relying solely on structured module lattices (ML-KEM + ML-DSA)
-#   L3 [MULTI-FAMILY]    PQC-only endpoint backed by >=2 independent PQC families (e.g. SLH-DSA root/cross-cert or FrodoKEM)
+#   L3 [MULTI-FAMILY]    PQC-only endpoint backed by >=2 independent PQC families (e.g. FrodoKEM/HQC or SLH-DSA root)
 #   + [LOW-RANK-WARN]    appended whenever low-rank module lattices (ML-KEM-512 or ML-DSA-44) are accepted/served
 
 set -uo pipefail
@@ -88,13 +90,22 @@ case ":$SIG_PQC:" in
 esac
 SIG_CLASSIC=$(_pqc_get PQC_SIGALGS_CLASSIC)
 
+AVAIL_TLS_GROUPS=$(openssl list -tls-groups 2>/dev/null | tr ':' '\n')
+
 HAS_MLKEM512_GROUP=no
-openssl list -tls-groups 2>/dev/null | tr ':' '\n' | grep -qx 'MLKEM512' && HAS_MLKEM512_GROUP=yes
+printf '%s\n' "$AVAIL_TLS_GROUPS" | grep -qx 'MLKEM512' && HAS_MLKEM512_GROUP=yes
 
 HAS_FRODO_GROUP=""
-for fg in p521_frodokem1344aes frodokem1344aes p521_frodokem1344shake frodokem1344shake; do
-    if openssl list -tls-groups 2>/dev/null | tr ':' '\n' | grep -qx "$fg"; then
+for fg in p521_frodo1344aes frodo1344aes p521_frodo1344shake frodo1344shake; do
+    if printf '%s\n' "$AVAIL_TLS_GROUPS" | grep -qx "$fg"; then
         HAS_FRODO_GROUP="${HAS_FRODO_GROUP:+$HAS_FRODO_GROUP:}$fg"
+    fi
+done
+
+HAS_HQC_GROUP=""
+for hg in p521_hqc5 hqc5; do
+    if printf '%s\n' "$AVAIL_TLS_GROUPS" | grep -qx "$hg"; then
+        HAS_HQC_GROUP="${HAS_HQC_GROUP:+$HAS_HQC_GROUP:}$hg"
     fi
 done
 
@@ -184,7 +195,7 @@ evaluate() {
     port=${port:-443}
     sni=${SNI:-$host}
 
-    local d h lr fr c t12 lg pq
+    local d h lr fr hq c t12 lg pq
     read -r -a d <<< "$(probe d "$connect" "$sni" "$PQC_CA")"
     local hyb_ok=()
     for g in ${HYBRID//:/ }; do
@@ -192,9 +203,9 @@ evaluate() {
         [ "${h[0]}" = ok ] && [ "${h[2]}" = "$g" ] && hyb_ok+=("$g")
     done
 
-    # Probe pure ML-KEM-1024 / ML-KEM-768 if hybrid list didn't match (e.g. pure PQC KEX listener)
+    # Probe pure ML-KEM-1024 / ML-KEM-768 if offered by the endpoint
     for pg in MLKEM1024 MLKEM768; do
-        if openssl list -tls-groups 2>/dev/null | tr ':' '\n' | grep -qx "$pg"; then
+        if printf '%s\n' "$AVAIL_TLS_GROUPS" | grep -qx "$pg"; then
             read -r -a h <<< "$(probe pg "$connect" "$sni" "" -tls1_3 -groups "$pg")"
             [ "${h[0]}" = ok ] && [ "${h[2]}" = "$pg" ] && hyb_ok+=("$pg")
         fi
@@ -210,7 +221,7 @@ evaluate() {
         fi
     fi
 
-    # Probe provider-gated FrodoKEM-1344 if available in client OpenSSL
+    # Probe provider-gated FrodoKEM-1344 (oqs-provider 0.12.0: p521_frodo1344aes, frodo1344aes, ...)
     local frodo_ok=()
     if [ -n "$HAS_FRODO_GROUP" ]; then
         for fg in ${HAS_FRODO_GROUP//:/ }; do
@@ -222,11 +233,24 @@ evaluate() {
         done
     fi
 
+    # Probe provider-gated HQC-5 (oqs-provider 0.12.0: p521_hqc5, hqc5)
+    local hqc_ok=()
+    if [ -n "$HAS_HQC_GROUP" ]; then
+        for hg in ${HAS_HQC_GROUP//:/ }; do
+            read -r -a hq <<< "$(probe hq "$connect" "$sni" "" -tls1_3 -groups "$hg")"
+            if [ "${hq[0]}" = ok ] && [ "${hq[2]}" = "$hg" ]; then
+                hqc_ok+=("$hg")
+                hyb_ok+=("$hg")
+            fi
+        done
+    fi
+
     read -r -a c   <<< "$(probe c "$connect" "$sni" "" -tls1_3 -groups "$CLASSIC_GROUPS")"
     read -r -a t12 <<< "$(probe t12 "$connect" "$sni" "" -tls1_2)"
     read -r -a lg  <<< "$(probe lg "$connect" "$sni" "$CLASSIC_CA" -sigalgs "$SIG_CLASSIC")"
     local pq_groups="$HYBRID"
     [ "$HAS_MLKEM512_GROUP" = yes ] && pq_groups="${pq_groups}:MLKEM1024:MLKEM768:MLKEM512"
+    [ -n "$HAS_HQC_GROUP" ] && pq_groups="${HAS_HQC_GROUP}:${pq_groups}"
     [ -n "$HAS_FRODO_GROUP" ] && pq_groups="${HAS_FRODO_GROUP}:${pq_groups}"
     read -r -a pq  <<< "$(probe pq "$connect" "$sni" "$PQC_CA" -tls1_3 -groups "$pq_groups" -sigalgs "$SIG_PQC_PROBE")"
 
@@ -293,10 +317,10 @@ evaluate() {
             fam_hash=yes
         fi
     fi
-    if [ "${#frodo_ok[@]}" -gt 0 ] || printf '%s\n' "${d[2]:-}" "${pq[2]:-}" | grep -qi 'frodokem'; then
+    if [ "${#frodo_ok[@]}" -gt 0 ] || printf '%s\n' "${d[2]:-}" "${pq[2]:-}" "$hybrid" | grep -qiE 'frodo'; then
         fam_frodo=yes
     fi
-    if printf '%s\n' "${d[2]:-}" "${pq[2]:-}" "$hybrid" | grep -qiE 'hqc|mceliece|bike'; then
+    if [ "${#hqc_ok[@]}" -gt 0 ] || printf '%s\n' "${d[2]:-}" "${pq[2]:-}" "$hybrid" | grep -qiE 'hqc|mceliece|bike'; then
         fam_code=yes
     fi
 

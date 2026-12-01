@@ -137,7 +137,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
 # 2. Strict envelope parsing of .wfsig2 into manifest + base64 signature blocks.
-awk -v man="$TMP/manifest.txt" -v slh="$TMP/slh.b64" -v mld="$TMP/mldsa.b64" '
+LC_ALL=C awk -v man="$TMP/manifest.txt" -v slh="$TMP/slh.b64" -v mld="$TMP/mldsa.b64" '
 BEGIN { st = 0; m_cnt = 0; s_cnt = 0; l_cnt = 0 }
 {
     sub(/\r$/, "")
@@ -206,8 +206,9 @@ if [ "$POLICY" = "dual-and" ]; then
         || refuse "ML-DSA-87 signature verification failed (role=$ROLE)" 5
 fi
 
-# 4. Validate canonical manifest header fields, cryptographic key binding, and file entries.
-awk -v exp_role="$ROLE" \
+# 4. Validate canonical manifest header fields, cryptographic key binding, and lexicographically ordered file entries.
+# Note: (p "") <= (prev "") forces byte-wise text comparison even for all-digit filenames (e.g. "10" before "9").
+LC_ALL=C awk -v exp_role="$ROLE" \
     -v exp_mode="$EXP_MODE" \
     -v exp_slh_fp="$SLH_SPKI_FP" \
     -v exp_mld_fp="$MLDSA_SPKI_FP" \
@@ -235,7 +236,7 @@ NR == 7 {
     if (b !~ /^(0|[1-9][0-9]*)$/) exit 32
     if (h3 !~ /^[0-9A-F]{64}$/) exit 33
     if (h5 !~ /^[0-9A-F]{128}$/) exit 34
-    if (prev != "" && p <= prev) exit 35
+    if (prev != "" && (p "") <= (prev "")) exit 35
     prev = p
     fcnt++
     print p, b, h3, h5 > entries
@@ -257,6 +258,9 @@ END {
 }
 
 # 5. Verify exact filename (file mode) or exact directory file set (dir mode).
+# Only the exact relative path of the active signature file (e.g. top-level "MANIFEST.wfsig2")
+# is skipped; any identically named file inside a subdirectory (e.g. "sub/MANIFEST.wfsig2")
+# MUST be present in the signed manifest or verification fails closed.
 if [ "$EXP_MODE" = "file" ]; then
     EXP_NAME=$(basename -- "$TARGET")
     GOT_NAME=$(cat "$TMP/listed.txt")
@@ -265,13 +269,15 @@ if [ "$EXP_MODE" = "file" ]; then
 else
     NON_REG=$(cd "$TARGET" && find . -mindepth 1 ! -type d ! -type f)
     [ -z "$NON_REG" ] || refuse "directory contains non-regular files or symlinks" 7
-    SIG_BASE=$(basename -- "$SIG_FILE")
-    SIG_IN_DIR=""
-    if [ "$(cd "$TARGET" && pwd)" = "$(cd "$(dirname -- "$SIG_FILE")" && pwd)" ]; then
-        SIG_IN_DIR=$SIG_BASE
-    fi
-    if [ -n "$SIG_IN_DIR" ]; then
-        ( cd "$TARGET" && find . -type f ! -name "$SIG_IN_DIR" ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/present.txt"
+    TARGET_REAL=$(realpath -- "$TARGET")
+    SIG_REAL=$(realpath -- "$SIG_FILE")
+    SIG_REL=""
+    case "$SIG_REAL" in
+        "$TARGET_REAL"/*) SIG_REL=${SIG_REAL#"$TARGET_REAL"/} ;;
+    esac
+    if [ -n "$SIG_REL" ]; then
+        ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' \
+            | LC_ALL=C awk -v skip="$SIG_REL" '$0 != skip' | LC_ALL=C sort > "$TMP/present.txt"
     else
         ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/present.txt"
     fi

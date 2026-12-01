@@ -1,9 +1,12 @@
 #!/bin/sh
 # Fail-closed dual-family model loader (PRV-05, CMP-02, WF-02, Rev 2 Phase 2).
 #
-# WF_MODEL_DIR (read-only mount) must be a wf-sign v2 directory holding:
-#   one .gguf file, model.meta, optionally chat_template.jinja, and MANIFEST.wfsig2
-#   (or standalone <model>.gguf + <model>.gguf.wfsig2 when no unsigned template is present).
+# WF_MODEL_DIR (read-only mount) MUST be a wf-sign v2 signed directory holding:
+#   one .gguf file, model.meta, optionally chat_template.jinja, and MANIFEST.wfsig2.
+# Per-file sidecar signatures (<model>.gguf.wfsig2) are intentionally refused so that
+# model.meta, chat_template.jinja, and the exact directory file set are cryptographically
+# bound together with the GGUF weights under one dual-family manifest.
+#
 # Pinned read-only trust anchors:
 #   /trust/artifact-slh.pub.pem   (SLH-DSA-SHA2-256s, FIPS 205)
 #   /trust/artifact-mldsa.pub.pem (ML-DSA-87, FIPS 204)
@@ -22,40 +25,15 @@ WF_CTX=${WF_CTX:-8192}
 WF_GPU_LAYERS=${WF_GPU_LAYERS:-999}       # CMP-09: keep weights VRAM-resident
 
 [ -d "$WF_MODEL_DIR" ] || { echo "inference: model directory $WF_MODEL_DIR missing" >&2; exit 1; }
+[ -f "$WF_MODEL_DIR/MANIFEST.wfsig2" ] || {
+    echo "inference: REFUSED $WF_MODEL_DIR: missing directory manifest MANIFEST.wfsig2 (per-file sidecar .wfsig2 is not accepted)" >&2
+    exit 1
+}
 
 t0=$(date +%s%3N 2>/dev/null || date +%s)
-if [ -f "$WF_MODEL_DIR/MANIFEST.wfsig2" ]; then
-    wf-verify --role gguf --policy "$WF_VERIFY_POLICY" \
-        --slh-pub "$WF_ARTIFACT_SLH_PUB" --mldsa-pub "$WF_ARTIFACT_MLDSA_PUB" \
-        "$WF_MODEL_DIR" || { echo "inference: model refused" >&2; exit 1; }
-else
-    n_pre=$(find "$WF_MODEL_DIR" -maxdepth 1 -name '*.gguf' | wc -l | tr -d '[:space:]')
-    if [ "$n_pre" -eq 1 ]; then
-        PRE_MODEL=$(find "$WF_MODEL_DIR" -maxdepth 1 -name '*.gguf')
-        if [ -f "$PRE_MODEL.wfsig2" ]; then
-            if [ -f "$WF_MODEL_DIR/chat_template.jinja" ] && [ ! -f "$WF_MODEL_DIR/chat_template.jinja.wfsig2" ]; then
-                echo "inference: unsigned chat_template.jinja refused alongside sidecar .wfsig2 (WF-02)" >&2
-                exit 1
-            fi
-            wf-verify --role gguf --policy "$WF_VERIFY_POLICY" \
-                --slh-pub "$WF_ARTIFACT_SLH_PUB" --mldsa-pub "$WF_ARTIFACT_MLDSA_PUB" \
-                "$PRE_MODEL" || { echo "inference: model refused" >&2; exit 1; }
-            if [ -f "$WF_MODEL_DIR/chat_template.jinja" ]; then
-                wf-verify --role gguf --policy "$WF_VERIFY_POLICY" \
-                    --slh-pub "$WF_ARTIFACT_SLH_PUB" --mldsa-pub "$WF_ARTIFACT_MLDSA_PUB" \
-                    "$WF_MODEL_DIR/chat_template.jinja" || { echo "inference: chat_template.jinja refused" >&2; exit 1; }
-            fi
-        else
-            wf-verify --role gguf --policy "$WF_VERIFY_POLICY" \
-                --slh-pub "$WF_ARTIFACT_SLH_PUB" --mldsa-pub "$WF_ARTIFACT_MLDSA_PUB" \
-                "$WF_MODEL_DIR" || { echo "inference: model refused" >&2; exit 1; }
-        fi
-    else
-        wf-verify --role gguf --policy "$WF_VERIFY_POLICY" \
-            --slh-pub "$WF_ARTIFACT_SLH_PUB" --mldsa-pub "$WF_ARTIFACT_MLDSA_PUB" \
-            "$WF_MODEL_DIR" || { echo "inference: model refused" >&2; exit 1; }
-    fi
-fi
+wf-verify --role gguf --policy "$WF_VERIFY_POLICY" \
+    --slh-pub "$WF_ARTIFACT_SLH_PUB" --mldsa-pub "$WF_ARTIFACT_MLDSA_PUB" \
+    "$WF_MODEL_DIR" || { echo "inference: model refused" >&2; exit 1; }
 t1=$(date +%s%3N 2>/dev/null || date +%s)
 elapsed_ms=$((t1 - t0))
 
@@ -72,4 +50,3 @@ fi
 
 echo "inference: verified in ${elapsed_ms}ms (policy=$WF_VERIFY_POLICY); serving $(basename "$MODEL") ($(grep -E '^name=' "$WF_MODEL_DIR/model.meta" | cut -d= -f2-))"
 exec llama-server "$@" ${WF_EXTRA_ARGS:-}
-

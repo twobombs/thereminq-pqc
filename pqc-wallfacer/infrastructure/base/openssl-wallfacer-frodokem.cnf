@@ -2,9 +2,17 @@
 # Activated ONLY when wallfacer/base is built with ENABLE_OQS_PROVIDER=1 and runtime sets
 # WF_ENABLE_OQS_PROVIDER=1 + WF_TLS_KEX_PROFILE=frodokem1344 (via wf-tls-policy).
 #
-# Prioritizes FrodoKEM-1344 (unstructured LWE, ISO/IEC 18033-2 Amd 2:2026) first, with
-# code-based HQC-256 as secondary option pending final FIPS 207 publication, and
-# SecP384r1MLKEM1024 (k=4) as high-rank hybrid fallback.
+# Uses exact oqs-provider 0.12.0 / liboqs 0.16.0 TLS group names:
+#   - FrodoKEM-1344 (unstructured LWE, ISO/IEC 18033-2 Amd 2:2026):
+#       p521_frodo1344aes, frodo1344aes, p521_frodo1344shake, frodo1344shake
+#   - HQC Level 5 (code-based, 256-bit security, secondary option pending FIPS 207):
+#       p521_hqc5, hqc5
+#   - High-rank module-lattice k=4 fallback:
+#       SecP384r1MLKEM1024
+#
+# The OpenSSL 3.5 '?' prefix skips absent optional provider groups without discarding the
+# entire Groups directive, so even direct OPENSSL_CONF loading without oqsprovider.so still
+# enforces SecP384r1MLKEM1024 (k=4) and never silently downgrades to X25519MLKEM768 (k=3).
 
 openssl_conf = openssl_init
 
@@ -27,4 +35,4 @@ system_default = system_default_sect
 
 [system_default_sect]
 MinProtocol = TLSv1.3
-Groups = p521_frodokem1344aes:frodokem1344aes:p521_frodokem1344shake:frodokem1344shake:p521_hqc256:hqc256:SecP384r1MLKEM1024
+Groups = ?p521_frodo1344aes:?frodo1344aes:?p521_frodo1344shake:?frodo1344shake:?p521_hqc5:?hqc5:SecP384r1MLKEM1024

@@ -133,7 +133,20 @@ if [ -d "$TARGET" ]; then
     rm -f "$TARGET/MANIFEST.wfsig2" "$TARGET/MANIFEST.sha384" "$TARGET/MANIFEST.sha384.sig"
     NON_REG=$(cd "$TARGET" && find . -mindepth 1 ! -type d ! -type f)
     [ -z "$NON_REG" ] || die "directory $TARGET contains symlinks or special files" 6
-    ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/list.txt"
+    TARGET_REAL=$(realpath -- "$TARGET")
+    SIG_OUT_DIR=$(dirname -- "$SIG_OUT")
+    mkdir -p "$SIG_OUT_DIR"
+    SIG_OUT_REAL="$(realpath -- "$SIG_OUT_DIR")/$(basename -- "$SIG_OUT")"
+    SIG_REL=""
+    case "$SIG_OUT_REAL" in
+        "$TARGET_REAL"/*) SIG_REL=${SIG_OUT_REAL#"$TARGET_REAL"/} ;;
+    esac
+    if [ -n "$SIG_REL" ]; then
+        ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' \
+            | LC_ALL=C awk -v skip="$SIG_REL" '$0 != skip' | LC_ALL=C sort > "$TMP/list.txt"
+    else
+        ( cd "$TARGET" && find . -type f ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/list.txt"
+    fi
     [ -s "$TMP/list.txt" ] || die "directory $TARGET is empty" 6
     if grep -Eq '^/|(^|/)\.\.(/|$)|[^A-Za-z0-9._/+-]' "$TMP/list.txt"; then
         echo "wf-sign: rename files first; allowed characters are A-Z a-z 0-9 . _ / + -" >&2

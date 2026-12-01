@@ -17,6 +17,7 @@
 #   - Critical DNS nameConstraints enforced on cross-certified web intermediate (--permit-dns).
 #   - Strips ambient OPENSSL_CONF / OPENSSL_MODULES, pins '-provider default', and never passes
 #     external digest flags (-sha256/-sha512) to Pure ML-DSA or SLH-DSA operations.
+#   - Emits canonical X.509 DER SHA3-256 root fingerprints matching wf-ca and wf-keyroll ceremony sheets.
 #   - Verifies issued leaves with 'openssl verify -x509_strict -verify_hostname' independently
 #     against BOTH Cold Root A (SLH-DSA-SHA2-256s) and Cold Root B (ML-DSA-87).
 
@@ -68,6 +69,11 @@ key_alg() {   # file -in|-pubin|-req|-x509
 sig_alg() {   # cert -> signature algorithm
     ossl x509 -provider default -in "$1" -noout -text 2>/dev/null \
         | sed -n 's/^ *Signature Algorithm: *//p' | head -n 1
+}
+
+cert_der_sha3_256() {   # cert -> uppercase SHA3-256 of X.509 DER bytes (matches wf-ca & wf-keyroll)
+    ossl x509 -provider default -in "$1" -outform DER 2>/dev/null \
+        | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}'
 }
 
 rand_serial() { echo "0x$(ossl rand -provider default -hex 16)"; }
@@ -430,7 +436,7 @@ cmd_crl() {
     note "CRL: $CA/int/crl.pem (publish to clients that check revocation)"
 }
 
-cmd_trust() {   # exports both roots, cross-certs, and SHA3-256 fingerprints for wf-keyroll
+cmd_trust() {   # exports both roots, cross-certs, and canonical X.509 DER SHA3-256 fingerprints for wf-keyroll
     [ -f "$CA/root/root.crt" ] || die "no root in $CA/root"
     need_openssl
     mkdir -p "$CA/trust"
@@ -460,8 +466,8 @@ cmd_trust() {   # exports both roots, cross-certs, and SHA3-256 fingerprints for
             echo "subject  $(ossl x509 -provider default -in "$CA/trust/pqc-slh-root.pem" -noout -subject | sed 's/^subject=//')"
             echo "alg      $(key_alg "$CA/trust/pqc-slh-root.pem" -x509)"
             echo "notAfter $(ossl x509 -provider default -in "$CA/trust/pqc-slh-root.pem" -noout -enddate | cut -d= -f2)"
-            echo "SHA-256  $(ossl x509 -provider default -in "$CA/trust/pqc-slh-root.pem" -noout -fingerprint -sha256 | cut -d= -f2)  (DER)"
-            echo "SHA3-256 $(ossl dgst -provider default -sha3-256 -r "$CA/trust/pqc-slh-root.pem" | cut -d' ' -f1 | tr a-f A-F)  (pqc-slh-root.pem, wf-keyroll)"
+            echo "SHA-256  $(ossl x509 -provider default -in "$CA/trust/pqc-slh-root.pem" -noout -fingerprint -sha256 | cut -d= -f2)  (X.509 DER)"
+            echo "SHA3-256 $(cert_der_sha3_256 "$CA/trust/pqc-slh-root.pem")  (X.509 DER, matches wf-ca / wf-keyroll)"
             echo
         fi
         echo "[Cold Root B — ML-DSA-87 Browser Bridge Root (Chromium 156 / WebPKI PQC)]"
@@ -469,12 +475,12 @@ cmd_trust() {   # exports both roots, cross-certs, and SHA3-256 fingerprints for
         echo "subject  $(ossl x509 -provider default -in "$CA/root/root.crt" -noout -subject | sed 's/^subject=//')"
         echo "alg      $(key_alg "$CA/root/root.crt" -x509)"
         echo "notAfter $(ossl x509 -provider default -in "$CA/root/root.crt" -noout -enddate | cut -d= -f2)"
-        echo "SHA-256  $(ossl x509 -provider default -in "$CA/root/root.crt" -noout -fingerprint -sha256 | cut -d= -f2)  (DER, browser / openssl x509 -fingerprint)"
-        echo "SHA3-256 $(ossl dgst -provider default -sha3-256 -r "$CA/trust/pqc-web-root.pem" | cut -d' ' -f1 | tr a-f A-F)  (pqc-web-root.pem, wf-keyroll)"
+        echo "SHA-256  $(ossl x509 -provider default -in "$CA/root/root.crt" -noout -fingerprint -sha256 | cut -d= -f2)  (X.509 DER, browser / openssl x509 -fingerprint)"
+        echo "SHA3-256 $(cert_der_sha3_256 "$CA/trust/pqc-web-root.pem")  (X.509 DER, matches wf-ca / wf-keyroll)"
     } > "$CA/trust/FINGERPRINTS"
     chmod 0644 "$CA/trust/FINGERPRINTS"
     cat "$CA/trust/FINGERPRINTS"
-    note "record both cold root SHA3-256 fingerprints on numbered wf-keyroll A4 sheets"
+    note "record both cold root X.509 DER SHA3-256 fingerprints on numbered wf-keyroll A4 sheets"
 }
 
 cmd_show() {   # cert
@@ -496,7 +502,7 @@ pqc-ca: cross-certified dual-root PQC PKI (SLH-DSA-SHA2-256s + ML-DSA-87, OpenSS
   sign <csr.pem> <outdir> [--days N]             on CA host: leaf + fullchain.pem + fullchain-slh.pem (<=30d)
   issue <site> <dns>... [--out dir] [--days N]   key-csr + sign in one step
   revoke <cert.pem> | crl                        revocation list
-  trust                                          export roots, cross-certs, and dual SHA3-256 fingerprints
+  trust                                          export roots, cross-certs, and canonical X.509 DER SHA3-256 fingerprints
   show <cert.pem>                                subject, SAN, nameConstraints, key & signature alg, size
 
 Environment: PQC_CA_DIR (./pqc-ca) PQC_CA_ALG (ML-DSA-87) PQC_INT_ALG (ML-DSA-87)

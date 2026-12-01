@@ -17,12 +17,17 @@ Context (ThereminQ-PQC, pqc-wallfacer):
       SLH-DSA-SHA2-256s, PKCS#8 PEM) can be relayed off-radio on 2 A4 sheets
       using --allow-secret, optionally passphrase-sealed with AES-256-GCM +
       scrypt (--seal).
+    - Dual-family offline ceremony sheets (ceremony) verify exact X.509 / SPKI
+      algorithms and record canonical DER SHA3-256 fingerprints (X.509 DER for
+      cold roots, SPKI DER for artifact public keys) matching wf-sign/wf-verify
+      manifests, wf-ca, and pqc-ca trust.
 
 Commands
-  encode   key file            -> PDF key-roll (plus optional per-frame PNGs)
-  decode   scans / text dumps  -> byte-identical key file, SHA3-256 verified
-  verify   scans / text dumps  -> dry-run integrity/fingerprint check (no write)
-  psk      new random PSK file (32 bytes default) for the envelope layer
+  encode    key file            -> PDF key-roll (plus optional per-frame PNGs)
+  decode    scans / text dumps  -> byte-identical key file, SHA3-256 verified
+  verify    scans / text dumps  -> dry-run integrity/fingerprint check (no write)
+  ceremony  dual roots + pubs   -> verified A4 ceremony sheet & QR frames
+  psk       new random PSK file (32 bytes default) for the envelope layer
 
 Frame format (QR alphanumeric mode, scanner-safe, RFC 9285 Base45 payload)
   WFK1:<KID>:<IDX>:<TOT>:<CRC32>:<BASE45>
@@ -100,6 +105,7 @@ PEM_PQC_OIDS = (
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x14", "SLH-DSA-SHA2-128s"),
     (b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x16", "SLH-DSA-SHA2-192s"),
 )
+PEM_PQC_OID_MAP = dict(PEM_PQC_OIDS)
 
 CLASS_LABEL = {
     "public": "RESTRICTED : public key, keep off the wire (initiator deniability)",
@@ -109,16 +115,157 @@ CLASS_LABEL = {
 }
 
 
+# ------------------------------------------------------ PEM & ASN.1 DER ---
+def extract_single_pem(data: bytes):
+    """If data contains exactly one valid PEM block, return (label, der_bytes); else None."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    blocks = []
+    cur_label = None
+    cur_body = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("-----BEGIN ") and line.endswith("-----"):
+            if cur_label is not None:
+                return None
+            cur_label = line[len("-----BEGIN "):-len("-----")]
+            if not cur_label:
+                return None
+            cur_body = []
+        elif line.startswith("-----END ") and line.endswith("-----"):
+            end_label = line[len("-----END "):-len("-----")]
+            if cur_label is None or end_label != cur_label:
+                return None
+            try:
+                der = base64.b64decode("".join(cur_body), validate=True)
+            except Exception:
+                return None
+            if not der:
+                return None
+            blocks.append((cur_label, der))
+            cur_label = None
+            cur_body = []
+        elif cur_label is not None:
+            if line:
+                cur_body.append(line)
+    if cur_label is not None or len(blocks) != 1:
+        return None
+    return blocks[0]
+
+
+def _der_read_tlv(buf: bytes, offset: int) -> tuple:
+    """Read one ASN.1 DER Tag-Length-Value at offset -> (tag, value_bytes, next_offset)."""
+    if offset + 2 > len(buf):
+        raise ValueError("truncated ASN.1 DER TLV")
+    tag = buf[offset]
+    lb = buf[offset + 1]
+    if lb < 0x80:
+        length = lb
+        vstart = offset + 2
+    else:
+        nlen = lb & 0x7F
+        if nlen == 0 or nlen > 4 or offset + 2 + nlen > len(buf):
+            raise ValueError("invalid ASN.1 DER length")
+        length = int.from_bytes(buf[offset + 2:offset + 2 + nlen], "big")
+        vstart = offset + 2 + nlen
+    vend = vstart + length
+    if vend > len(buf):
+        raise ValueError("ASN.1 DER value exceeds buffer")
+    return tag, buf[vstart:vend], vend
+
+
+def _der_alg_id_oid_tlv(alg_seq_val: bytes) -> bytes:
+    """Extract raw OID TLV bytes from an ASN.1 AlgorithmIdentifier SEQUENCE body."""
+    tag, val, _ = _der_read_tlv(alg_seq_val, 0)
+    if tag != 0x06 or len(val) >= 0x80:
+        raise ValueError("AlgorithmIdentifier missing OBJECT IDENTIFIER")
+    return bytes((0x06, len(val))) + val
+
+
+def parse_spki_algorithm(der: bytes) -> str:
+    """Strictly parse SubjectPublicKeyInfo DER and return the NIST PQC algorithm name (or '')."""
+    tag, outer, end = _der_read_tlv(der, 0)
+    if tag != 0x30 or end != len(der):
+        raise ValueError("SubjectPublicKeyInfo is not a single DER SEQUENCE")
+    tag_alg, alg_val, pos = _der_read_tlv(outer, 0)
+    if tag_alg != 0x30:
+        raise ValueError("SubjectPublicKeyInfo missing AlgorithmIdentifier SEQUENCE")
+    tag_key, _, pos = _der_read_tlv(outer, pos)
+    if tag_key != 0x03 or pos != len(outer):
+        raise ValueError("SubjectPublicKeyInfo missing subjectPublicKey BIT STRING")
+    oid_tlv = _der_alg_id_oid_tlv(alg_val)
+    return PEM_PQC_OID_MAP.get(oid_tlv, "")
+
+
+def parse_x509_algorithms(der: bytes) -> tuple:
+    """Strictly parse X.509 Certificate DER -> (subject_pk_alg, outer_sig_alg)."""
+    tag, cert_val, end = _der_read_tlv(der, 0)
+    if tag != 0x30 or end != len(der):
+        raise ValueError("X.509 certificate is not a single DER SEQUENCE")
+    t_tbs, tbs_val, pos = _der_read_tlv(cert_val, 0)
+    t_sigalg, sigalg_val, pos = _der_read_tlv(cert_val, pos)
+    t_sigval, _, pos = _der_read_tlv(cert_val, pos)
+    if t_tbs != 0x30 or t_sigalg != 0x30 or t_sigval != 0x03 or pos != len(cert_val):
+        raise ValueError("malformed X.509 Certificate top-level structure")
+    outer_sig_oid = _der_alg_id_oid_tlv(sigalg_val)
+
+    # Walk tbsCertificate: [0] version?, serialNumber, signature, issuer, validity, subject, spki
+    p = 0
+    t, _, nxt = _der_read_tlv(tbs_val, p)
+    if t == 0xA0:  # optional explicit version
+        p = nxt
+    t_ser, _, p = _der_read_tlv(tbs_val, p)
+    t_tsig, tsig_val, p = _der_read_tlv(tbs_val, p)
+    t_iss, _, p = _der_read_tlv(tbs_val, p)
+    t_val, _, p = _der_read_tlv(tbs_val, p)
+    t_sub, _, p = _der_read_tlv(tbs_val, p)
+    t_spki, spki_val, p = _der_read_tlv(tbs_val, p)
+    if (t_ser, t_tsig, t_iss, t_val, t_sub, t_spki) != (0x02, 0x30, 0x30, 0x30, 0x30, 0x30):
+        raise ValueError("malformed X.509 tbsCertificate fields")
+    if _der_alg_id_oid_tlv(tsig_val) != outer_sig_oid:
+        raise ValueError("X.509 tbsCertificate.signature does not match Certificate.signatureAlgorithm")
+
+    t_pkalg, pkalg_val, _ = _der_read_tlv(spki_val, 0)
+    if t_pkalg != 0x30:
+        raise ValueError("X.509 subjectPublicKeyInfo missing AlgorithmIdentifier")
+    spki_oid = _der_alg_id_oid_tlv(pkalg_val)
+    return PEM_PQC_OID_MAP.get(spki_oid, ""), PEM_PQC_OID_MAP.get(outer_sig_oid, "")
+
+
 def _pem_pqc_alg(data: bytes, is_cert: bool = False) -> str:
     """Identify NIST PQC algorithm OID(s) inside a PEM block, if present."""
-    lines = [
-        ln.strip() for ln in data.splitlines()
-        if ln.strip() and not ln.strip().startswith(b"-----")
-    ]
-    try:
-        der = base64.b64decode(b"".join(lines), validate=False)
-    except Exception:
-        return ""
+    pem = extract_single_pem(data)
+    if pem is not None:
+        label, der = pem
+        if label == "CERTIFICATE":
+            try:
+                subj_alg, sig_alg = parse_x509_algorithms(der)
+                if subj_alg and sig_alg and sig_alg != subj_alg:
+                    return f"{subj_alg} (signed by {sig_alg})"
+                if subj_alg:
+                    return subj_alg
+                if sig_alg:
+                    return sig_alg
+            except ValueError:
+                pass
+        elif label == "PUBLIC KEY":
+            try:
+                alg = parse_spki_algorithm(der)
+                if alg:
+                    return alg
+            except ValueError:
+                pass
+    else:
+        lines = [
+            ln.strip() for ln in data.splitlines()
+            if ln.strip() and not ln.strip().startswith(b"-----")
+        ]
+        try:
+            der = base64.b64decode(b"".join(lines), validate=False)
+        except Exception:
+            return ""
     hits = []
     for oid, name in PEM_PQC_OIDS:
         pos = der.find(oid)
@@ -128,7 +275,6 @@ def _pem_pqc_alg(data: bytes, is_cert: bool = False) -> str:
         return ""
     hits.sort(key=lambda x: x[0])
     if is_cert and len(hits) >= 2:
-        # In X.509 DER, signatureAlgorithm precedes subjectPublicKeyInfo.
         sig_alg, subj_alg = hits[0][1], hits[-1][1]
         if sig_alg != subj_alg:
             return f"{subj_alg} (signed by {sig_alg})"
@@ -297,6 +443,20 @@ def fingerprint(data: bytes) -> str:
     return hashlib.sha3_256(data).hexdigest().upper()
 
 
+def canonical_fingerprint(data: bytes) -> tuple:
+    """Return (SHA3-256 hex, scope) using ASN.1 DER bytes for single PEM PUBLIC KEY /
+    CERTIFICATE blocks (matching wf-sign/wf-verify SPKI DER, wf-ca, and pqc-ca) and raw bytes
+    for binary keys, PSKs, private keys, or multi-block files."""
+    pem = extract_single_pem(data)
+    if pem is not None:
+        label, der = pem
+        if label == "PUBLIC KEY":
+            return fingerprint(der), "SPKI DER"
+        if label == "CERTIFICATE":
+            return fingerprint(der), "X.509 DER"
+    return fingerprint(data), "raw"
+
+
 def fp_groups(fp: str, per_line: int = 8) -> list:
     groups = [fp[i:i + 4] for i in range(0, len(fp), 4)]
     return [" ".join(groups[i:i + per_line]) for i in range(0, len(groups), per_line)]
@@ -337,7 +497,7 @@ def qr_capacity(version: int, ecc: str) -> int:
 
 def build_frames(data: bytes, label: str, klass: str, version: int, ecc: str,
                  sealed: bool = False, key_sha3_256: str = "", key_len: int = 0,
-                 capacity: int = 0):
+                 capacity: int = 0, der_sha3_256: str = "", der_scope: str = ""):
     cap = capacity or qr_capacity(version, ecc)
     per_frame = ((cap - HEADER_LEN) // 3) * 2
     chunks = [data[i:i + per_frame] for i in range(0, len(data), per_frame)]
@@ -349,6 +509,9 @@ def build_frames(data: bytes, label: str, klass: str, version: int, ecc: str,
         "sha3_256": fp, "chunk": per_frame, "frames": tot,
         "qr": f"{version}-{ecc}", "relay": "paper-qr",
     }
+    if der_sha3_256 and der_scope and der_scope != "raw":
+        manifest["der_sha3_256"] = der_sha3_256
+        manifest["der_scope"] = der_scope
     if sealed:
         manifest["sealed"] = True
         manifest["cipher"] = "scrypt-aes-256-gcm"
@@ -359,7 +522,6 @@ def build_frames(data: bytes, label: str, klass: str, version: int, ecc: str,
     frames = [make_frame(kid, 0, tot, json.dumps(manifest, separators=(",", ":")).encode())]
     frames += [make_frame(kid, i + 1, tot, c) for i, c in enumerate(chunks)]
     return frames, manifest
-
 
 
 # ---------------------------------------------------------------- PDF ------
@@ -411,7 +573,8 @@ def write_pdf(path: str, frames: list, manifest: dict, version: int, ecc: str,
     pages = data_pages + 1
     klass_line = CLASS_LABEL.get(manifest["class"], CLASS_LABEL["unknown"])
     sealed = bool(manifest.get("sealed"))
-    verify_fp = manifest.get("key_sha3_256", manifest["sha3_256"])
+    der_scope = manifest.get("der_scope", "")
+    verify_fp = manifest.get("der_sha3_256") or manifest.get("key_sha3_256", manifest["sha3_256"])
 
     c = canvas.Canvas(path, pagesize=A4)
     c.setTitle(f"Wallfacer key-roll {kid}")
@@ -428,7 +591,7 @@ def write_pdf(path: str, frames: list, manifest: dict, version: int, ecc: str,
         c.line(margin, H - margin - head + 2 * mm, W - margin, H - margin - head + 2 * mm)
         c.line(margin, margin + foot - 2 * mm, W - margin, margin + foot - 2 * mm)
         c.setFont("Courier", 7)
-        fp_tag = "ROLL SHA3-256 " if sealed else "SHA3-256 "
+        fp_tag = "ROLL SHA3-256 " if (sealed or der_scope) else "SHA3-256 "
         c.drawString(margin, margin + 2 * mm,
                      fp_tag + manifest["sha3_256"][:32] + " " + manifest["sha3_256"][32:])
         c.drawRightString(W - margin, margin + 2 * mm, "WFK1 paper QR relay (off radio/IP)")
@@ -466,10 +629,11 @@ def write_pdf(path: str, frames: list, manifest: dict, version: int, ecc: str,
         y -= 5.5 * mm
     y -= 2.5 * mm
     c.setFont("Helvetica-Bold", 10)
+    scope_tag = f" ({der_scope})" if der_scope else ""
     fp_heading = (
-        "Key SHA3-256 fingerprint (verified after unseal; read back on second channel)"
+        f"Key SHA3-256{scope_tag} fingerprint (verified after unseal; read back on second channel)"
         if sealed
-        else "SHA3-256 fingerprint (read back by voice or second channel)"
+        else f"SHA3-256{scope_tag} fingerprint (read back by voice or second channel)"
     )
     c.drawString(margin, y, fp_heading)
     y -= 6 * mm
@@ -616,26 +780,32 @@ def reassemble_frames(args, unseal: bool = True):
             key_data = unseal_payload(raw, pw)
         except Exception as exc:
             sys.exit(f"Failed to unseal paper key-roll (wrong passphrase or tampered data): {exc}")
-        key_fp = fingerprint(key_data)
+        raw_key_fp = fingerprint(key_data)
         if manifest:
-            if manifest.get("key_sha3_256") and manifest["key_sha3_256"] != key_fp:
+            if manifest.get("key_sha3_256") and manifest["key_sha3_256"] != raw_key_fp:
                 sys.exit("Unsealed key does not match manifest key_sha3_256")
             if manifest.get("key_len") and manifest["key_len"] != len(key_data):
                 sys.exit("Unsealed key length does not match manifest key_len")
     else:
         key_data = raw
-        key_fp = roll_fp
+
+    if sealed and not unseal:
+        canon_fp, fp_scope = roll_fp, "raw"
+    else:
+        canon_fp, fp_scope = canonical_fingerprint(key_data)
+        if manifest and manifest.get("der_sha3_256") and manifest["der_sha3_256"] != canon_fp:
+            sys.exit("Reassembled key/certificate DER SHA3-256 does not match manifest der_sha3_256")
 
     if getattr(args, "expect", None):
         expected = args.expect.replace(" ", "").upper()
-        if expected != key_fp:
-            sys.exit("SHA3-256 differs from --expect fingerprint")
+        if expected != canon_fp:
+            sys.exit(f"SHA3-256 ({fp_scope}) differs from --expect fingerprint")
 
-    return key_data, key_fp, roll_fp, manifest, sealed
+    return key_data, canon_fp, fp_scope, roll_fp, manifest, sealed
 
 
 def cmd_decode(args):
-    data, fp, roll_fp, manifest, sealed = reassemble_frames(args, unseal=True)
+    data, fp, fp_scope, roll_fp, manifest, sealed = reassemble_frames(args, unseal=True)
     write_secret_file(args.output, data, mode=0o600)
     if args.write_checksum:
         chk_path = args.output + ".sha3_256"
@@ -648,13 +818,14 @@ def cmd_decode(args):
     print(f"Wrote {args.output}: {len(data):,} bytes, {label}{seal_note} (mode 600)")
     if args.write_checksum:
         print(f"Wrote {args.output}.sha3_256 (mode 600)")
-    print("SHA3-256:")
+    scope_tag = f" ({fp_scope})" if fp_scope != "raw" else ""
+    print(f"SHA3-256{scope_tag}:")
     for line in fp_groups(fp):
         print("  " + line)
 
 
 def cmd_verify(args):
-    data, fp, roll_fp, manifest, sealed = reassemble_frames(args, unseal=not args.no_unseal)
+    data, fp, fp_scope, roll_fp, manifest, sealed = reassemble_frames(args, unseal=not args.no_unseal)
     if sealed and args.no_unseal:
         label = manifest.get("type", "sealed key-roll") if manifest else "sealed key-roll"
         print(f"Verified sealed roll (unseal skipped): {len(data):,} bytes, {label}")
@@ -667,7 +838,8 @@ def cmd_verify(args):
         label = manifest["type"]
     seal_note = " [unsealed]" if sealed else ""
     print(f"Verified OK: {len(data):,} bytes, {label}{seal_note} (nothing written)")
-    print("SHA3-256:")
+    scope_tag = f" ({fp_scope})" if fp_scope != "raw" else ""
+    print(f"SHA3-256{scope_tag}:")
     for line in fp_groups(fp):
         print("  " + line)
 
@@ -686,7 +858,8 @@ def cmd_encode(args):
         label = args.type
 
     want_seal = bool(args.seal or args.passphrase_file or args.passphrase_env)
-    key_fp = fingerprint(raw_data)
+    raw_key_fp = fingerprint(raw_data)
+    canon_fp, fp_scope = canonical_fingerprint(raw_data)
     if want_seal:
         pw = resolve_passphrase(args, confirm=True)
         payload_data = seal_payload(raw_data, pw)
@@ -695,7 +868,9 @@ def cmd_encode(args):
 
     frames, manifest = build_frames(
         payload_data, label, klass, args.qr_version, args.ecc,
-        sealed=want_seal, key_sha3_256=key_fp, key_len=len(raw_data),
+        sealed=want_seal, key_sha3_256=raw_key_fp, key_len=len(raw_data),
+        der_sha3_256=canon_fp if fp_scope != "raw" else "",
+        der_scope=fp_scope if fp_scope != "raw" else "",
     )
     pages = None
     if args.output:
@@ -720,8 +895,9 @@ def cmd_encode(args):
         print(f"Sheets    {pages} (A4) -> {args.output}")
     if args.frames_out:
         print(f"FramesOut {args.frames_out} (mode 600)")
-    print("Key SHA3-256:" if want_seal else "SHA3-256:")
-    for line in fp_groups(key_fp):
+    scope_tag = f" ({fp_scope})" if fp_scope != "raw" else ""
+    print(f"Key SHA3-256{scope_tag}:" if want_seal else f"SHA3-256{scope_tag}:")
+    for line in fp_groups(canon_fp):
         print("  " + line)
     if want_seal:
         print("Roll SHA3-256:")
@@ -731,8 +907,8 @@ def cmd_encode(args):
 
 def write_ceremony_pdf(path: str, record: dict, qr_items: list, ecc: str,
                        cols: int, rows: int, node: str) -> int:
-    """Render numbered A4 ceremony sheets recording both cold root SHA3-256 fingerprints
-    and scannable WFK1 QR frames for dual artifact-signing public keys."""
+    """Render numbered A4 ceremony sheets recording canonical DER SHA3-256 fingerprints
+    for both cold roots and scannable WFK1 QR frames for dual artifact-signing public keys."""
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
     from reportlab.pdfgen import canvas
@@ -790,7 +966,7 @@ def write_ceremony_pdf(path: str, record: dict, qr_items: list, ecc: str,
         y -= 4.5 * mm
         c.setFont("Helvetica", 8.5)
         c.drawString(margin + 3 * mm, y,
-                     f"File: {entry['filename']}  |  Detected: {entry['type']}  |  {entry['len']:,} bytes")
+                     f"File: {entry['filename']}  |  Verified: {entry['algorithm']} ({entry['sha3_256_scope']})  |  {entry['der_len']:,} DER bytes")
         y -= 5 * mm
         c.setFont("Courier-Bold", 10.5)
         for line in fp_groups(entry["sha3_256"]):
@@ -799,14 +975,14 @@ def write_ceremony_pdf(path: str, record: dict, qr_items: list, ecc: str,
         y -= 4 * mm
 
     c.setFont("Helvetica-Bold", 9.5)
-    c.drawString(margin, y, "Enclave Provisioning & Verification")
+    c.drawString(margin, y, "Enclave Provisioning & Verification (All fingerprints are canonical DER SHA3-256)")
     y -= 5 * mm
     c.setFont("Helvetica", 8.5)
     for step in (
-        "1. Confirm both Cold Root SHA3-256 fingerprints out-of-band against wf-ca / pqc-ca trust.",
-        f"2. Decode SLH-DSA pubkey: wf-keyroll decode <pdf/scans> --kid {record['artifact_slh_pub']['kid']} -o artifact-slh.pub.pem --expect <SHA3>",
-        f"3. Decode ML-DSA pubkey:  wf-keyroll decode <pdf/scans> --kid {record['artifact_mldsa_pub']['kid']} -o artifact-mldsa.pub.pem --expect <SHA3>",
-        "4. Mount both public keys read-only (:ro) into wallfacer/inference and wallfacer/gateway.",
+        "1. Confirm both Cold Root X.509 DER SHA3-256 fingerprints against wf-ca / pqc-ca trust.",
+        f"2. Decode SLH-DSA pubkey: wf-keyroll decode <pdf/scans> --kid {record['artifact_slh_pub']['kid']} -o artifact-slh.pub.pem --expect <SPKI-DER-SHA3>",
+        f"3. Decode ML-DSA pubkey:  wf-keyroll decode <pdf/scans> --kid {record['artifact_mldsa_pub']['kid']} -o artifact-mldsa.pub.pem --expect <SPKI-DER-SHA3>",
+        "4. Cross-check artifact SPKI DER SHA3-256 values directly against .wfsig2 manifests.",
     ):
         c.drawString(margin + 3 * mm, y, step)
         y -= 4.5 * mm
@@ -834,35 +1010,96 @@ def write_ceremony_pdf(path: str, record: dict, qr_items: list, ecc: str,
     return pages
 
 
+def validate_ceremony_input(path: str, role_name: str, expected_pem_label: str,
+                            expected_alg: str) -> tuple:
+    """Strictly validate PEM block type, ASN.1 DER structure, and exact PQC algorithm OID
+    for a dual-family ceremony input. Returns (raw_bytes, der_bytes, label, scope)."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if not raw:
+        sys.exit(f"REFUSED: {role_name} ({path}) is empty")
+    lbl, klass = detect_key_type(raw)
+    if klass == "secret-key":
+        sys.exit(f"REFUSED: {role_name} ({path}) is a private key ({lbl}); ceremony sheets accept public keys/roots only")
+
+    pem = extract_single_pem(raw)
+    if pem is None:
+        sys.exit(f"REFUSED: {role_name} ({path}) must contain a single valid PEM {expected_pem_label} block")
+    pem_label, der = pem
+    if pem_label != expected_pem_label:
+        sys.exit(
+            f"REFUSED: {role_name} ({path}) has PEM type '{pem_label}', expected '{expected_pem_label}'"
+        )
+
+    if expected_pem_label == "CERTIFICATE":
+        try:
+            subj_alg, sig_alg = parse_x509_algorithms(der)
+        except ValueError as exc:
+            sys.exit(f"REFUSED: {role_name} ({path}) has invalid X.509 DER: {exc}")
+        if subj_alg != expected_alg or sig_alg != expected_alg:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) algorithm mismatch "
+                f"(got key='{subj_alg or 'unknown'}', sig='{sig_alg or 'unknown'}', "
+                f"expected self-signed '{expected_alg}')"
+            )
+        scope = "X.509 DER"
+    elif expected_pem_label == "PUBLIC KEY":
+        try:
+            spki_alg = parse_spki_algorithm(der)
+        except ValueError as exc:
+            sys.exit(f"REFUSED: {role_name} ({path}) has invalid SPKI DER: {exc}")
+        if spki_alg != expected_alg:
+            sys.exit(
+                f"REFUSED: {role_name} ({path}) algorithm mismatch "
+                f"(got '{spki_alg or 'unknown'}', expected '{expected_alg}')"
+            )
+        scope = "SPKI DER"
+    else:
+        sys.exit(f"REFUSED: unsupported ceremony PEM type '{expected_pem_label}'")
+
+    return raw, der, lbl, scope
+
+
 def cmd_ceremony(args):
-    """Record SHA3-256 fingerprints for both 10-year cold roots and provision dual artifact
-    public keys onto numbered A4 QR sheets + optional JSON audit log (Rev 2 Phase 1 & 3)."""
-    def load_public_item(path: str, role_name: str, encode_qr: bool):
-        with open(path, "rb") as fh:
-            raw = fh.read()
-        if not raw:
-            sys.exit(f"{role_name} ({path}) is empty")
-        lbl, klass = detect_key_type(raw)
-        if klass == "secret-key":
-            sys.exit(f"REFUSED: {role_name} ({path}) is a private key ({lbl}); ceremony sheets accept public keys/roots only")
-        fp = fingerprint(raw)
+    """Verify exact algorithms and record canonical DER SHA3-256 fingerprints for both
+    10-year cold roots plus scannable WFK1 QR frames for dual artifact public keys."""
+    def load_verified_item(path: str, role_name: str, expected_pem_label: str,
+                           expected_alg: str, encode_qr: bool):
+        raw, der, lbl, scope = validate_ceremony_input(
+            path, role_name, expected_pem_label, expected_alg
+        )
+        der_fp = fingerprint(der)
         entry = {
             "filename": os.path.basename(path),
             "type": lbl,
+            "algorithm": expected_alg,
+            "sha3_256_scope": scope,
             "len": len(raw),
-            "sha3_256": fp,
+            "der_len": len(der),
+            "sha3_256": der_fp,
         }
         frames = []
         if encode_qr:
-            frames, man = build_frames(raw, lbl, "public", args.qr_version, args.ecc)
+            frames, man = build_frames(
+                raw, lbl, "public", args.qr_version, args.ecc,
+                der_sha3_256=der_fp, der_scope=scope,
+            )
             entry["kid"] = man["sha3_256"][:8]
             entry["frames"] = man["frames"] + 1
         return entry, frames
 
-    root_a, root_a_frames = load_public_item(args.slh_root, "Cold Root A (SLH-DSA)", args.include_root_qrs)
-    root_b, root_b_frames = load_public_item(args.mldsa_root, "Cold Root B (ML-DSA)", args.include_root_qrs)
-    pub_slh, slh_frames = load_public_item(args.slh_pub, "Artifact SLH-DSA public key", True)
-    pub_mld, mld_frames = load_public_item(args.mldsa_pub, "Artifact ML-DSA public key", True)
+    root_a, root_a_frames = load_verified_item(
+        args.slh_root, "Cold Root A (SLH-DSA)", "CERTIFICATE", "SLH-DSA-SHA2-256s", args.include_root_qrs
+    )
+    root_b, root_b_frames = load_verified_item(
+        args.mldsa_root, "Cold Root B (ML-DSA)", "CERTIFICATE", "ML-DSA-87", args.include_root_qrs
+    )
+    pub_slh, slh_frames = load_verified_item(
+        args.slh_pub, "Artifact SLH-DSA public key", "PUBLIC KEY", "SLH-DSA-SHA2-256s", True
+    )
+    pub_mld, mld_frames = load_verified_item(
+        args.mldsa_pub, "Artifact ML-DSA public key", "PUBLIC KEY", "ML-DSA-87", True
+    )
 
     qr_items = []
     if args.include_root_qrs:
@@ -893,10 +1130,10 @@ def cmd_ceremony(args):
         write_secret_file(args.log, (json.dumps(record, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
     print(f"Ceremony  {record['ceremony_sha3_256'][:8]}")
-    print(f"Root A    {root_a['type']}  SHA3-256 {root_a['sha3_256']}")
-    print(f"Root B    {root_b['type']}  SHA3-256 {root_b['sha3_256']}")
-    print(f"Art SLH   KID {pub_slh['kid']}  SHA3-256 {pub_slh['sha3_256']}")
-    print(f"Art MLDSA KID {pub_mld['kid']}  SHA3-256 {pub_mld['sha3_256']}")
+    print(f"Root A    {root_a['algorithm']} (X.509 DER)  SHA3-256 {root_a['sha3_256']}")
+    print(f"Root B    {root_b['algorithm']} (X.509 DER)  SHA3-256 {root_b['sha3_256']}")
+    print(f"Art SLH   KID {pub_slh['kid']} (SPKI DER)   SHA3-256 {pub_slh['sha3_256']}")
+    print(f"Art MLDSA KID {pub_mld['kid']} (SPKI DER)   SHA3-256 {pub_mld['sha3_256']}")
     if pages is not None:
         print(f"Sheets    {pages} (A4) -> {args.output}")
     if args.log:
@@ -949,7 +1186,7 @@ def main():
     d.add_argument("inputs", nargs="+", help="PNG/JPG scans, PDF, or .txt (one frame per line)")
     d.add_argument("-o", "--output", required=True)
     d.add_argument("--kid", help="select a specific 8-hex KID from multi-key ceremony sheets")
-    d.add_argument("--expect", help="SHA3-256 read back from the sender, hex")
+    d.add_argument("--expect", help="canonical SHA3-256 (DER for cert/pubkey, raw for binary keys), hex")
     d.add_argument("--write-checksum", action="store_true",
                    help="also write <output>.sha3_256 (mode 600) for gateway startup verification")
     _add_passphrase_args(d)
@@ -958,14 +1195,14 @@ def main():
     v = sub.add_parser("verify", help="verify scans / PDF / text dumps without writing key")
     v.add_argument("inputs", nargs="+", help="PNG/JPG scans, PDF, or .txt (one frame per line)")
     v.add_argument("--kid", help="select a specific 8-hex KID from multi-key ceremony sheets")
-    v.add_argument("--expect", help="SHA3-256 read back from the sender, hex")
+    v.add_argument("--expect", help="canonical SHA3-256 (DER for cert/pubkey, raw for binary keys), hex")
     v.add_argument("--no-unseal", action="store_true",
                    help="check WFK1 framing and roll SHA3-256 without prompting for passphrase")
     _add_passphrase_args(v)
     v.set_defaults(func=cmd_verify)
 
     c = sub.add_parser("ceremony",
-                       help="record dual 10y cold root SHA3-256 fingerprints & provision dual artifact public keys on A4 QR sheets")
+                       help="verify algorithms, record canonical DER SHA3-256 cold root fingerprints & provision dual artifact public keys on A4 QR sheets")
     c.add_argument("--slh-root", required=True, help="Cold Root A (SLH-DSA-SHA2-256s) root certificate PEM")
     c.add_argument("--mldsa-root", required=True, help="Cold Root B (ML-DSA-87) root certificate PEM")
     c.add_argument("--slh-pub", required=True, help="SLH-DSA-SHA2-256s artifact public key PEM")
@@ -994,5 +1231,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-

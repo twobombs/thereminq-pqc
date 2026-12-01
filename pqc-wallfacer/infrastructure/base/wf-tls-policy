@@ -8,8 +8,9 @@
 #
 # Profiles (WF_TLS_KEX_PROFILE):
 #   mlkem1024     (default) Native OpenSSL 3.5 default provider, SecP384r1MLKEM1024 (k=4)
-#   frodokem1344  Provider-gated oqs-provider profile prioritizing FrodoKEM-1344 (unstructured LWE)
-#                 with HQC-256 secondary; requires WF_ENABLE_OQS_PROVIDER=1 and oqsprovider module.
+#   frodokem1344  Provider-gated oqs-provider 0.12.0 profile prioritizing FrodoKEM-1344
+#                 (p521_frodo1344aes / frodo1344aes, unstructured LWE) with HQC-5
+#                 (p521_hqc5 / hqc5) secondary; requires WF_ENABLE_OQS_PROVIDER=1 and oqsprovider.so.
 
 set -eu
 
@@ -34,8 +35,10 @@ select_conf() {
             [ -f "$FRODO_CNF" ] || die "missing $FRODO_CNF"
             OPENSSL_CONF="$FRODO_CNF" openssl list -providers 2>/dev/null | grep -qi 'oqsprovider' \
                 || die "oqsprovider is not installed or failed to load (build wallfacer/base with ENABLE_OQS_PROVIDER=1)"
-            OPENSSL_CONF="$FRODO_CNF" openssl list -kem-algorithms 2>/dev/null | grep -qi 'frodokem1344' \
-                || die "oqsprovider loaded without FrodoKEM-1344 support"
+            OPENSSL_CONF="$FRODO_CNF" openssl list -tls-groups 2>/dev/null | tr ':' '\n' | grep -qx 'p521_frodo1344aes' \
+                || die "oqsprovider loaded without FrodoKEM-1344 TLS group support (expected p521_frodo1344aes)"
+            OPENSSL_CONF="$FRODO_CNF" openssl list -kem-algorithms 2>/dev/null | grep -qi 'frodo1344aes' \
+                || die "oqsprovider loaded without FrodoKEM-1344 KEM support (expected frodo1344aes)"
             printf '%s\n' "$FRODO_CNF"
             ;;
         *)

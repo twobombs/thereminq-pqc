@@ -8,6 +8,8 @@
 #     (web-mldsa-int-by-slh.crt.pem) with critical DNS nameConstraints.
 #   - Bumps internal KEM key generation tier from ML-KEM-768 (k=3) to ML-KEM-1024 (k=4).
 #   - Generates dual-family artifact/overlay signing keys (SLH-DSA-SHA2-256s + ML-DSA-87).
+#   - Computes canonical DER SHA3-256 fingerprints (X.509 DER for certificates, SPKI DER for
+#     public keys) matching wf-sign/wf-verify manifests, pqc-ca trust, and wf-keyroll sheets.
 #   - Strips ambient OPENSSL_CONF / OPENSSL_MODULES, pins '-provider default', and never passes
 #     external digest flags (-sha256/-sha512) to Pure SLH-DSA or ML-DSA operations.
 #
@@ -62,9 +64,72 @@ csr_first_dns() {   # $1 = csr
 
 rand_serial() { echo "0x$(ossl rand -provider default -hex 16)"; }
 
-print_fp() {   # $1 = file
-    fp=$(env -u OPENSSL_CONF -u OPENSSL_MODULES openssl dgst -sha3-256 -r "$1" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')
-    printf '%s' "$fp"
+pem_single_label() {   # $1 = file -> prints PEM block label iff file has exactly one BEGIN/END block
+    LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        /^-----BEGIN [A-Z0-9 ]+-----$/ {
+            b++
+            if (b == 1) {
+                lbl = $0
+                sub(/^-----BEGIN /, "", lbl)
+                sub(/-----$/, "", lbl)
+            }
+            next
+        }
+        /^-----END [A-Z0-9 ]+-----$/ {
+            e++
+            el = $0
+            sub(/^-----END /, "", el)
+            sub(/-----$/, "", el)
+            if (e == 1 && el != lbl) mismatch = 1
+            next
+        }
+        END { if (b == 1 && e == 1 && !mismatch) print lbl }
+    ' "$1"
+}
+
+pem_to_der() {   # $1 = single-block PEM file -> raw ASN.1 DER on stdout (CRLF/whitespace independent)
+    LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        /^-----BEGIN [A-Z0-9 ]+-----$/ { in_b = 1; next }
+        /^-----END [A-Z0-9 ]+-----$/   { in_b = 0; exit }
+        in_b { gsub(/[[:space:]]/, ""); printf "%s", $0 }
+    ' "$1" | base64 -d
+}
+
+fp_scope() {   # $1 = file -> "X.509 DER" | "SPKI DER" | "raw"
+    lbl=$(pem_single_label "$1")
+    case "$lbl" in
+        CERTIFICATE)  printf '%s' "X.509 DER" ;;
+        "PUBLIC KEY") printf '%s' "SPKI DER" ;;
+        *)            printf '%s' "raw" ;;
+    esac
+}
+
+print_fp() {   # $1 = file -> canonical uppercase SHA3-256 (DER for single cert/pubkey PEM, raw otherwise)
+    f=$1
+    lbl=$(pem_single_label "$f")
+    case "$lbl" in
+        CERTIFICATE)
+            if ossl x509 -provider default -in "$f" -outform DER >/dev/null 2>&1; then
+                ossl x509 -provider default -in "$f" -outform DER 2>/dev/null \
+                    | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}'
+                return
+            fi
+            pem_to_der "$f" | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}'
+            return
+            ;;
+        "PUBLIC KEY")
+            if ossl pkey -provider default -pubin -in "$f" -outform DER >/dev/null 2>&1; then
+                ossl pkey -provider default -pubin -in "$f" -outform DER 2>/dev/null \
+                    | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}'
+                return
+            fi
+            pem_to_der "$f" | ossl dgst -provider default -sha3-256 -r | awk '{print toupper($1)}'
+            return
+            ;;
+    esac
+    ossl dgst -provider default -sha3-256 -r "$f" | awk '{print toupper($1)}'
 }
 
 cmd_init_root() {   # CN — Sole Enclave Cold Root A (SLH-DSA-SHA2-256s, 10y)
@@ -83,7 +148,7 @@ cmd_init_root() {   # CN — Sole Enclave Cold Root A (SLH-DSA-SHA2-256s, 10y)
         -out "$d/root.crt"
     chmod 0400 "$d/root.key"; chmod 0644 "$d/root.crt"
     echo "wf-ca: Cold Root A (SLH-DSA-SHA2-256s, ${ROOT_DAYS}d) created: $d/root.crt"
-    echo "  SHA3-256: $(print_fp "$d/root.crt")"
+    echo "  SHA3-256 (X.509 DER): $(print_fp "$d/root.crt")"
 }
 
 cmd_init_bridge_root() {   # CN — Optional ML-DSA-87 Bridge Cold Root B (10y, Chromium 156 bridge)
@@ -102,7 +167,7 @@ cmd_init_bridge_root() {   # CN — Optional ML-DSA-87 Bridge Cold Root B (10y, 
         -out "$d/root.crt"
     chmod 0400 "$d/root.key"; chmod 0644 "$d/root.crt"
     echo "wf-ca: Bridge Root B (ML-DSA-87, ${ROOT_DAYS}d) created: $d/root.crt"
-    echo "  SHA3-256: $(print_fp "$d/root.crt")"
+    echo "  SHA3-256 (X.509 DER): $(print_fp "$d/root.crt")"
 }
 
 write_ca_cnf() {
@@ -213,7 +278,7 @@ subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid
 nameConstraints=critical,$nc
 EOF
-    if [ -d "$out" ] || [ "${out%.pem}" = "$out" ] && [ "${out%.crt}" = "$out" ]; then
+    if [ -d "$out" ] || { [ "${out%.pem}" = "$out" ] && [ "${out%.crt}" = "$out" ]; }; then
         mkdir -p "$out"
         slh_out="$out/web-mldsa-int-by-slh.crt.pem"
         mld_out="$out/web-mldsa-int-by-mldsa.crt.pem"
@@ -303,8 +368,8 @@ cmd_signing_key() {   # name -> dual-family <name>-slh.key/.pub.pem + <name>-mld
 
     chmod 0600 "$slh_k" "$mld_k"; chmod 0644 "$slh_p" "$mld_p"
     echo "wf-ca: dual-family signing keys created for '$name':"
-    echo "  SLH-DSA-SHA2-256s: $slh_k -> $slh_p (SHA3-256 $(print_fp "$slh_p"))"
-    echo "  ML-DSA-87:         $mld_k -> $mld_p (SHA3-256 $(print_fp "$mld_p"))"
+    echo "  SLH-DSA-SHA2-256s: $slh_k -> $slh_p (SPKI DER SHA3-256 $(print_fp "$slh_p"))"
+    echo "  ML-DSA-87:         $mld_k -> $mld_p (SPKI DER SHA3-256 $(print_fp "$mld_p"))"
 }
 
 cmd_kem_key() {   # name -> internal ML-KEM-1024 (k=4) keypair
@@ -319,14 +384,19 @@ cmd_kem_key() {   # name -> internal ML-KEM-1024 (k=4) keypair
     [ "$(key_hdr "$p" -pubin)" = "ML-KEM-1024 Public-Key:" ] \
         || die "generated KEM key is not ML-KEM-1024"
     chmod 0600 "$k"; chmod 0644 "$p"
-    echo "wf-ca: internal ML-KEM-1024 (k=4) key created: $k -> $p (SHA3-256 $(print_fp "$p"))"
+    echo "wf-ca: internal ML-KEM-1024 (k=4) key created: $k -> $p (SPKI DER SHA3-256 $(print_fp "$p"))"
 }
 
 cmd_fingerprint() {   # file
     f=${1:?file required}
     [ -f "$f" ] || die "file not found: $f"
+    scope=$(fp_scope "$f")
     fp=$(print_fp "$f")
-    echo "wf-ca: SHA3-256 $f"
+    if [ "$scope" = "raw" ]; then
+        echo "wf-ca: SHA3-256 $f"
+    else
+        echo "wf-ca: SHA3-256 ($scope) $f"
+    fi
     echo "  $fp"
 }
 
@@ -342,7 +412,7 @@ wf-ca — Wallfacer private PQC PKI (OpenSSL 3.5, Rev 2 Dual-Family Hardening)
   revoke <crt> | crl                                revoke leaf and regenerate CRL                PKI-08
   signing-key <name>                                dual SLH-DSA-SHA2-256s + ML-DSA-87 keys       PRV-01, Rev 2
   kem-key <name>                                    internal ML-KEM-1024 (k=4) keypair            Rev 2 Layer 2
-  fingerprint <file>                                print SHA3-256 for wf-keyroll paper QR check
+  fingerprint <file>                                print canonical SHA3-256 (DER for cert/pubkey, raw otherwise)
 EOF
 }
 

@@ -4,7 +4,7 @@ Prints a post-quantum key as numbered QR frames on A4 and rebuilds the byte-iden
 
 - **Static public keys**: the Classic McEliece 460896 static key (`pub/pqpk`, 524,160 bytes) never crosses IP or the radio link; the radio only carries 188-byte Rosenpass ciphertexts and fixed-size envelopes inside the 500-byte payload.
 - **PQC private keys (radio-network alternative)**: when the radio network is unavailable, denied, or disallowed for private key material, a node's PQC private key (`pqsk`, ML-DSA-87, ML-KEM-768/1024, SLH-DSA-SHA2-256s, or OpenSSL PKCS#8 PEM) can be relayed physically on **2 A4 sheets** using `--allow-secret --seal` (passphrase-encrypted with `scrypt` + `AES-256-GCM`) and verified on gateway startup (`WF_KEY_RELAY=paper-qr`).
-- **Dual-family ceremony & public-key provisioning (Rev 2)**: `ceremony` records `SHA3-256` fingerprints for both 10-year cold roots (`Cold Root A: SLH-DSA-SHA2-256s` and `Cold Root B: ML-DSA-87`) and embeds scannable `WFK1` QR frames for both artifact-signing public keys (`artifact-slh.pub.pem` + `artifact-mldsa.pub.pem`) on numbered A4 QR sheets.
+- **Dual-family ceremony & public-key provisioning (Rev 2)**: `ceremony` validates exact PEM types and ASN.1 DER PQC algorithm OIDs (`SLH-DSA-SHA2-256s` Cold Root A, `ML-DSA-87` Cold Root B, and matching artifact public keys), records canonical DER `SHA3-256` fingerprints (`X.509 DER` for cold roots, `SPKI DER` for artifact public keys — matching `.wfsig2` manifests, `wf-ca`, and `pqc-ca`), and embeds scannable `WFK1` QR frames on numbered A4 QR sheets.
 
 ## Install
 

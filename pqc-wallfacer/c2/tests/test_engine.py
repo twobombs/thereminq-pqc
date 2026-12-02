@@ -119,6 +119,16 @@ class TestStepEngine(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_psk_settle(0)
 
+    def test_cpu_only_write_demo_env_sets_render_gid_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = C2Paths.from_default(Path(td))
+            state = StateStore(paths.state_file, paths.demo_env_file)
+            env_path = state.write_demo_env(cpu_only=True)
+            assert env_path is not None
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("RENDER_GID=0\n", text)
+            self.assertIn("WF_GPU_LAYERS=0\n", text)
+
     def test_p6_5_compose_hardening_validator(self) -> None:
         good = {
             "services": {

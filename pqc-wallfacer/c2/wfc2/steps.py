@@ -775,7 +775,7 @@ class StepEngine:
         h = r.stdout.strip().upper()
         if r.rc == 0 and re.fullmatch(r"[0-9A-F]{64}", h):
             self.state.set("node_a_pqsk_sha3", h)
-            self.state.write_demo_env()
+            self.state.write_demo_env(cpu_only=self._cpu_only)
             return StepOutcome("pass", f"NODE_A_PQSK_SHA3={h[:16]}... recorded")
         return StepOutcome("fail", f"hash-pqsk node-a failed: {r.stderr.strip()}")
 
@@ -1161,7 +1161,7 @@ class StepEngine:
         return StepOutcome("pass", "gatekeeper readability gate OK") if r.rc == 0 else StepOutcome("fail", r.stderr.strip())
 
     def _v_p6_5(self) -> StepOutcome:
-        self.state.write_demo_env()
+        self.state.write_demo_env(cpu_only=self._cpu_only)
         r = self.runner.run(self._dc_argv("config", "--format", "json"), step_id="P6.5", timeout=20)
         if r.rc != 0:
             return StepOutcome("fail", f"compose config failed: {r.stderr.strip()}")
@@ -1181,7 +1181,7 @@ class StepEngine:
         drift = self._v_p1_6()
         if drift.state == "fail":
             return drift
-        self.state.write_demo_env()
+        self.state.write_demo_env(cpu_only=self._cpu_only)
         r = self.runner.run(self._dc_argv("up", "-d", "inference"), step_id="P7.1", timeout=60)
         return None if r.rc == 0 else StepOutcome("fail", r.stderr.strip())
 

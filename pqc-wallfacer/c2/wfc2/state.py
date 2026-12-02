@@ -109,12 +109,12 @@ class StateStore:
             }
             self._save_locked()
 
-    def write_demo_env(self) -> Path | None:
+    def write_demo_env(self, *, cpu_only: bool = False) -> Path | None:
         if self._env_path is None:
             return None
         with self._lock:
             psk_settle = validate_psk_settle(int(self._data.get("psk_settle_s", MIN_PSK_SETTLE_S)))
-            gpu_mode = self._data.get("gpu_mode", "vulkan")
+            gpu_mode = "cpu" if cpu_only else self._data.get("gpu_mode", "vulkan")
             render_gid = str(self._data.get("render_gid") or ("0" if gpu_mode == "cpu" else ""))
             gpu_layers = "0" if gpu_mode == "cpu" else "999"
             node_a_sha3 = str(self._data.get("node_a_pqsk_sha3") or "")

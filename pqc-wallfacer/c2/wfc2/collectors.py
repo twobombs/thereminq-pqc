@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from .paths import C2Paths
@@ -68,16 +69,36 @@ def parse_container_inspect(text: str) -> dict[str, Any]:
     return {"status": "absent", "restart_count": 0}
 
 
+_DOCKER_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _parse_docker_ts(raw: str) -> datetime | None:
+    """Parse Docker RFC3339 timestamps with variable fractional second precision."""
+    m = _DOCKER_TS_RE.match(raw.strip())
+    if not m:
+        return None
+    base, frac, tz = m.group(1), m.group(2) or "", m.group(3)
+    if tz == "Z":
+        tz = "+00:00"
+    micro = (frac + "000000")[:6]
+    try:
+        return datetime.fromisoformat(f"{base}.{micro}{tz}")
+    except ValueError:
+        return None
+
+
 def is_door_stale(node_a_info: dict[str, Any], door_a_info: dict[str, Any]) -> bool:
-    """Finding 5: door-a shares node-a netns; if node-a restarted more recently than door-a, door-a is stuck in old netns."""
+    """Finding 5 & Item c: door-a shares node-a netns; compare parsed datetimes to detect stale netns."""
     if node_a_info.get("status") != "running":
         return False
     if door_a_info.get("status") != "running":
         return True
-    na_ts = str(node_a_info.get("started_at") or "")
-    da_ts = str(door_a_info.get("started_at") or "")
-    if na_ts and da_ts:
-        return na_ts > da_ts
+    na_dt = _parse_docker_ts(str(node_a_info.get("started_at") or ""))
+    da_dt = _parse_docker_ts(str(door_a_info.get("started_at") or ""))
+    if na_dt is not None and da_dt is not None:
+        return na_dt > da_dt
     return False
 
 

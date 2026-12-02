@@ -30,7 +30,7 @@ cmd_mkdirs() {
     # Rosenpass v0.2.2 `rp genkey` and `rp pubkey` refuse existing directories.
     # Note (Finding 2): keyroll/relay is owned 0:0 mode 700 for root-run wf-keyroll
     # (which has --cap-drop ALL and therefore no CAP_DAC_OVERRIDE).
-    # Note (Finding 7): inbox/ is created by the host user before mkdirs; never chown it to root.
+    # Note (Finding 7 & Item b): inbox/ and c2/ are created by the host user before mkdirs; never chown them to root.
     mkdir -p \
         "$DEMO/pki" \
         "$DEMO/trust" \
@@ -43,8 +43,7 @@ cmd_mkdirs() {
         "$DEMO/keyroll/relay" \
         "$DEMO/models/current" \
         "$DEMO/policy" \
-        "$DEMO/tamper" \
-        "$DEMO/c2"
+        "$DEMO/tamper"
 
     chown 10001:10001 "$DEMO/pki"
     chmod 0700 "$DEMO/pki"
@@ -72,8 +71,7 @@ cmd_mkdirs() {
         "$DEMO/sign/node-a/bundle" \
         "$DEMO/sign/node-b" \
         "$DEMO/sign/node-b/bundle" \
-        "$DEMO/tamper" \
-        "$DEMO/c2"
+        "$DEMO/tamper"
 
     chown 0:0 "$DEMO/keyroll/relay" "$DEMO/pub"
     chmod 0700 "$DEMO/keyroll/relay"
@@ -165,10 +163,17 @@ cmd_stash_pqsk() {
 cmd_check_pqsk_absent() {
     node=${1:?node required}
     check_node "$node"
-    if [ -e "$DEMO/secret/$node/rosenpass/pqsk" ]; then
-        die "$node pqsk still exists in rosenpass/"
+    cur="$DEMO/secret/$node/rosenpass/pqsk"
+    orig="$DEMO/secret/$node/original/pqsk"
+    if [ ! -e "$cur" ]; then
+        echo "fs-helper: $node pqsk absent"
+        return 0
     fi
-    echo "fs-helper: $node pqsk absent"
+    if [ -f "$orig" ] && cmp -s "$cur" "$orig"; then
+        echo "fs-helper: $node original pqsk already stashed and matches decoded key"
+        return 0
+    fi
+    die "$node pqsk still exists in rosenpass/ without matching original/"
 }
 
 cmd_verify_decoded_pqsk() {
@@ -223,6 +228,23 @@ cmd_list_bundle() {
     bdir="$DEMO/sign/$node/bundle"
     [ -d "$bdir" ] || die "missing bundle dir $bdir"
     (cd "$bdir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+}
+
+cmd_verify_bundle() {
+    node=${1:?node required}
+    peer=${2:?peer required}
+    check_node "$node"
+    check_node "$peer"
+    bdir="$DEMO/sign/$node/bundle"
+    [ -f "$bdir/SERIAL" ] || die "missing $bdir/SERIAL"
+    [ -f "$bdir/peers.conf" ] || die "missing $bdir/peers.conf"
+    for f in pqpk wgpk; do
+        [ -f "$bdir/peers/$peer/$f" ] || die "missing $bdir/peers/$peer/$f"
+        [ -f "$DEMO/pub/$peer/$f" ] || die "missing $DEMO/pub/$peer/$f"
+        cmp -s "$bdir/peers/$peer/$f" "$DEMO/pub/$peer/$f" \
+            || die "$node bundle peers/$peer/$f differs from pub/$peer/$f"
+    done
+    echo "fs-helper: $node bundle matches pub/$peer/{pqpk,wgpk}"
 }
 
 cmd_own_bundles() {
@@ -340,6 +362,7 @@ case "$sub" in
     verify-decoded-pqsk)  cmd_verify_decoded_pqsk "$@" ;;
     bundle)               cmd_bundle "$@" ;;
     list-bundle)          cmd_list_bundle "$@" ;;
+    verify-bundle)        cmd_verify_bundle "$@" ;;
     own-bundles)          cmd_own_bundles "$@" ;;
     stage-model)          cmd_stage_model "$@" ;;
     stage-policy)         cmd_stage_policy "$@" ;;

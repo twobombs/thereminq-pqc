@@ -530,6 +530,7 @@ class StepEngine:
     def _a_p2_1(self) -> StepOutcome | None:
         self.paths.demo_dir.mkdir(parents=True, exist_ok=True)
         (self.paths.demo_dir / "inbox").mkdir(parents=True, exist_ok=True)
+        (self.paths.demo_dir / "c2").mkdir(parents=True, exist_ok=True)
         r = self.runner.run(self._helper_argv("mkdirs"), step_id="P2.1", timeout=30)
         return None if r.rc == 0 else StepOutcome("fail", r.stderr.strip())
 
@@ -689,19 +690,11 @@ class StepEngine:
         except ValueError as exc:
             return StepOutcome("fail", f"cannot parse ceremony.json: {exc}")
         fps = self.state.get("fingerprints", {})
-        keys = doc.get("artifact_keys") or doc.get("keys") or []
         kids: list[tuple[str, str]] = []
-        if isinstance(keys, dict):
-            for k, v in keys.items():
-                if isinstance(v, dict) and v.get("kid"):
-                    exp = fps.get("artifact_slh" if "slh" in k.lower() else "artifact_mldsa", "")
-                    kids.append((str(v["kid"]), exp))
-        elif isinstance(keys, list):
-            for item in keys:
-                if isinstance(item, dict) and item.get("kid"):
-                    label = str(item.get("label") or item.get("algorithm") or "").lower()
-                    exp = fps.get("artifact_slh" if "slh" in label else "artifact_mldsa", "")
-                    kids.append((str(item["kid"]), exp))
+        for field_name, fp_key in (("artifact_slh_pub", "artifact_slh"), ("artifact_mldsa_pub", "artifact_mldsa")):
+            entry = doc.get(field_name)
+            if isinstance(entry, dict) and entry.get("kid"):
+                kids.append((str(entry["kid"]), fps.get(fp_key, "")))
         if len(kids) < 2:
             found = re.findall(r'"kid"\s*:\s*"([0-9A-Fa-f]{8})"', raw_json)
             if len(found) >= 2:
@@ -935,12 +928,10 @@ class StepEngine:
         return None if r.rc == 0 else StepOutcome("fail", r.stderr.strip())
 
     def _v_p4_bundle(self, node: str, peer: str, step_id: str) -> StepOutcome:
-        r = self.runner.run(self._helper_argv("list-bundle", node), step_id=step_id, timeout=15)
-        files = set(r.stdout.strip().splitlines())
-        required = {"SERIAL", "peers.conf", f"peers/{peer}/pqpk", f"peers/{peer}/wgpk"}
-        if r.rc == 0 and required.issubset(files):
-            return StepOutcome("pass", f"{node} bundle has {sorted(required)}")
-        return StepOutcome("fail", f"{node} bundle missing files: {sorted(required - files)}")
+        r = self.runner.run(self._helper_argv("verify-bundle", node, peer), step_id=step_id, timeout=15)
+        if r.rc == 0:
+            return StepOutcome("pass", r.stdout.strip() or f"{node} bundle matches pub/{peer}/{{pqpk,wgpk}}")
+        return StepOutcome("fail", r.stderr.strip() or f"{node} bundle verification failed")
 
     def _a_p4_3(self) -> StepOutcome | None:
         for node in ("node-a", "node-b"):

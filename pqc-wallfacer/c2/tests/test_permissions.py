@@ -43,7 +43,7 @@ MKDIRS_MODEL: dict[str, tuple[int, int]] = {
     "models/current": (10001, 0o755),
     "policy": (10001, 0o755),
     "tamper": (10001, 0o755),
-    "c2": (0, 0o755),
+    "c2": (os.getuid(), 0o755),
 }
 
 
@@ -144,9 +144,10 @@ class TestReviewFindings(unittest.TestCase):
         self.assertNotIn("pub/node-b", body)
         self.assertIn("keyroll/relay", body)
         self.assertNotIn('"$DEMO/inbox"', body)
+        self.assertNotIn('"$DEMO/c2"', body)
 
     def test_findings_1_2_3_7_dac_permissions_across_p2_and_p3(self) -> None:
-        """Simulate Linux DAC (uid, mode, no CAP_DAC_OVERRIDE) for every docker run in P2.1, P2.8, P3.1-P3.8."""
+        """Simulate Linux DAC (uid, mode, no CAP_DAC_OVERRIDE) for every docker run in P2.1, P2.8, P3.1-P3.8, P4.1."""
         with tempfile.TemporaryDirectory() as td:
             demo = Path(td)
             paths = C2Paths.from_default(demo)
@@ -154,11 +155,14 @@ class TestReviewFindings(unittest.TestCase):
             state.set("fingerprints", {"artifact_slh": "A" * 64, "artifact_mldsa": "B" * 64})
             state.set("node_b_pqsk_sha3", "C" * 64)
 
+            # Item d: real wf-ceremony-v2 JSON layout from wallfacer_paper_keyroll.py
             ceremony_json = json.dumps({
-                "artifact_keys": {
-                    "slh": {"kid": "11223344"},
-                    "mldsa": {"kid": "55667788"},
-                }
+                "format": "wf-ceremony-v2",
+                "node": "DEMO-ENCLAVE",
+                "cold_root_a": {"sha3_256": "1" * 64},
+                "cold_root_b": {"sha3_256": "2" * 64},
+                "artifact_slh_pub": {"kid": "11223344", "sha3_256": "A" * 64},
+                "artifact_mldsa_pub": {"kid": "55667788", "sha3_256": "B" * 64},
             })
 
             def handler(step_id: str, cmd: tuple[str, ...]) -> tuple[int, str, str]:
@@ -180,14 +184,22 @@ class TestReviewFindings(unittest.TestCase):
             runner = RecordingRunner(paths.audit_file, handler)
             engine = StepEngine(paths, runner, state)
 
-            # Finding 7: P2.1 creates inbox/ as host user before helper runs
+            # Finding 7 & Item b: P2.1 creates inbox/ and c2/ as host user before helper runs
             self.assertIsNone(engine._a_p2_1())
             self.assertTrue((demo / "inbox").is_dir())
             self.assertEqual((demo / "inbox").stat().st_uid, os.getuid())
+            self.assertTrue((demo / "c2").is_dir())
+            self.assertEqual((demo / "c2").stat().st_uid, os.getuid())
 
-            # Finding 3: P2.8 verify reads ceremony.json via fs-helper (no host file read needed!)
+            # Finding 3 & Item d: P2.8 verify reads ceremony.json via fs-helper and parses artifact_slh_pub/mldsa_pub KIDs
             res_p28 = engine._v_p2_8()
             self.assertEqual(res_p28.state, "pass", res_p28.evidence)
+            decode_kids = [
+                cmd[cmd.index("--kid") + 1]
+                for sid, cmd in runner.calls
+                if sid == "P2.8" and "--kid" in cmd
+            ]
+            self.assertEqual(decode_kids, ["11223344", "55667788"])
 
             # Finding 1: P3.1 genkey/pubkey mounts parents secret/node-a and pub (not pub/node-a)
             self.assertIsNone(engine._gen_node_keys("node-a", "P3.1"))
@@ -198,6 +210,12 @@ class TestReviewFindings(unittest.TestCase):
             self.assertEqual(engine._v_p3_6().state, "pass")
             self.assertIsNone(engine._a_p3_7())
             self.assertEqual(engine._v_p3_8().state, "pass")
+
+            # Item a: P4.1 verifies bundle keys byte-for-byte via verify-bundle
+            self.assertEqual(engine._v_p4_bundle("node-a", "node-b", "P4.1").state, "pass")
+            self.assertTrue(
+                any("/h/fs-helper.sh" in cmd and "verify-bundle" in cmd for sid, cmd in runner.calls if sid == "P4.1")
+            )
 
             # Verify Linux DAC access for EVERY docker run call recorded
             for step_id, cmd in runner.calls:
@@ -246,13 +264,18 @@ class TestReviewFindings(unittest.TestCase):
             self.assertEqual(r102.state, "pass", r102.evidence)
 
     def test_finding_5_door_a_stale_detection_and_p11_7_restart(self) -> None:
-        """Finding 5: is_door_stale flags door-a when node-a restarted newer; P11.7 restarts door-a after node-a."""
-        na_old = parse_container_inspect("running 0 2026-12-02T01:00:00.000000Z")
-        da_ok = parse_container_inspect("running 0 2026-12-02T01:00:05.000000Z")
-        na_new = parse_container_inspect("running 1 2026-12-02T01:05:00.000000Z")
+        """Finding 5 & Item c: is_door_stale compares parsed datetimes (even same-second); P11.7 restarts door-a."""
+        na_old = parse_container_inspect("running 0 2026-12-02T01:00:00.123456789Z")
+        da_ok = parse_container_inspect("running 0 2026-12-02T01:00:00.5Z")
+        na_new = parse_container_inspect("running 1 2026-12-02T01:00:00.9Z")
 
+        # 0.123456s < 0.5s < 0.9s (string compare would get .123456789Z vs .5Z wrong if lengths differed!)
         self.assertFalse(is_door_stale(na_old, da_ok))
         self.assertTrue(is_door_stale(na_new, da_ok))
+        self.assertFalse(is_door_stale(
+            parse_container_inspect("running 0 2026-12-02T01:00:00.12Z"),
+            parse_container_inspect("running 0 2026-12-02T01:00:00.2Z"),
+        ))
 
         # Check P11.7 restarts door-a after node-a
         with tempfile.TemporaryDirectory() as td:

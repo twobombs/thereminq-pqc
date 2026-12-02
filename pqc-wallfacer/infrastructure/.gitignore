@@ -1,0 +1,5 @@
+# Demo runtime directory (generated keys, bundles, models, C2 audit/state)
+runtime-demo/
+.env
+__pycache__/
+*.pyc

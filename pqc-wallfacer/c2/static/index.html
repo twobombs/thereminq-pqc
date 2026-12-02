@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wallfacer C2 Console</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <h1>Wallfacer C2</h1>
+      <span class="subtitle" id="conn-status">disconnected</span>
+      <span class="pill" id="active-action-pill">idle</span>
+    </div>
+    <form class="auth-bar" id="auth-form">
+      <label for="token-input">Token</label>
+      <input type="password" id="token-input" autocomplete="off" placeholder="Paste 64-hex C2 token">
+      <button type="submit">Connect</button>
+    </form>
+  </header>
+
+  <section class="toolbar" id="actions-bar">
+    <button data-action="preflight">Preflight</button>
+    <button data-action="setup">Setup all</button>
+    <button data-action="up" class="primary">Start</button>
+    <button data-action="probe" class="accent">Initiate connection</button>
+    <button data-action="fail-closed">Run fail-closed tests</button>
+    <button data-action="tamper-tests">Tamper tests</button>
+    <button data-action="rollback-test" class="warn">Rollback test</button>
+    <button data-action="stale-test" class="warn">Stale PSK test</button>
+    <button data-action="down" class="danger">Stop</button>
+    <button data-action="wipe" class="danger">Wipe demo</button>
+    <span class="action-msg" id="action-msg"></span>
+  </section>
+
+  <main class="grid">
+    <!-- Perimeter Panel -->
+    <section class="panel" id="panel-perimeter">
+      <h2>Perimeter</h2>
+      <div id="perimeter-nodes" class="node-cards"></div>
+      <div class="subpanel">
+        <h3>Dark perimeter scan (P8)</h3>
+        <div id="dark-scan-body" class="kv-list muted">Not run yet</div>
+      </div>
+    </section>
+
+    <!-- Tunnel Panel -->
+    <section class="panel" id="panel-tunnel">
+      <h2>Tunnel (Rosenpass + WireGuard)</h2>
+      <div id="tunnel-body" class="muted">Waiting for telemetry...</div>
+    </section>
+
+    <!-- Data IO Panel -->
+    <section class="panel" id="panel-dataio">
+      <h2>Data IO</h2>
+      <div class="subpanel">
+        <h3>WireGuard transfer (5 min)</h3>
+        <div id="wg-io-body" class="muted">No transfer data</div>
+        <svg id="wg-sparkline" class="sparkline" viewBox="0 0 320 64" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="subpanel">
+        <h3>Gatekeeper decisions</h3>
+        <div id="gk-io-body" class="muted">No decisions yet</div>
+      </div>
+      <div class="subpanel">
+        <h3>Last probe (P10)</h3>
+        <div id="probe-card" class="muted">No probe run yet</div>
+      </div>
+    </section>
+
+    <!-- Provenance Panel -->
+    <section class="panel" id="panel-provenance">
+      <h2>Provenance</h2>
+      <div id="provenance-body" class="muted">Waiting for setup...</div>
+    </section>
+
+    <!-- Setup Steps Panel -->
+    <section class="panel panel-wide" id="panel-setup">
+      <div class="panel-head">
+        <h2>Setup &amp; Verification (P0 to P12)</h2>
+        <select id="phase-filter">
+          <option value="ALL">All phases</option>
+          <option value="P0">P0 Preflight</option>
+          <option value="P1">P1 Images</option>
+          <option value="P2">P2 PKI &amp; Ceremony</option>
+          <option value="P3">P3 Node Keys &amp; Paper QR</option>
+          <option value="P4">P4 Peer Bundles</option>
+          <option value="P5">P5 Model &amp; Policy</option>
+          <option value="P6">P6 Readability Gate</option>
+          <option value="P7">P7 Enclave Start</option>
+          <option value="P8">P8 Dark Scan</option>
+          <option value="P9">P9 Tunnel &amp; Hold-down</option>
+          <option value="P10">P10 Connection Test</option>
+          <option value="P11">P11 Fail-Closed Tests</option>
+          <option value="P12">P12 Teardown</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table class="steps-table">
+          <thead>
+            <tr>
+              <th>Step</th>
+              <th>Title</th>
+              <th>State</th>
+              <th>Duration</th>
+              <th>Evidence</th>
+            </tr>
+          </thead>
+          <tbody id="steps-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Event Log Panel -->
+    <section class="panel panel-wide" id="panel-events">
+      <div class="panel-head">
+        <h2>Merged Event Log</h2>
+        <div class="filters">
+          <select id="log-service-filter">
+            <option value="ALL">All services</option>
+          </select>
+          <select id="log-level-filter">
+            <option value="ALL">All levels</option>
+            <option value="error">Error</option>
+            <option value="warn">Warn</option>
+            <option value="info">Info</option>
+          </select>
+        </div>
+      </div>
+      <div id="event-log" class="log-box"></div>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" class="modal">
+    <h3 id="confirm-title">Confirm action</h3>
+    <p id="confirm-body"></p>
+    <div class="modal-actions">
+      <button id="confirm-cancel">Cancel</button>
+      <button id="confirm-ok" class="danger">Confirm</button>
+    </div>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

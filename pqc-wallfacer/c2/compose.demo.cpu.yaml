@@ -1,0 +1,7 @@
+# Compose override for CPU-only hosts without /dev/dri or render group (P0.4 / R6).
+services:
+  inference:
+    devices: !reset []
+    group_add: !reset []
+    environment:
+      WF_GPU_LAYERS: "0"

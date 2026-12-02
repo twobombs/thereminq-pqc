@@ -1,0 +1,119 @@
+name: wf-demo
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  tmpfs: ["/tmp:size=64m,mode=1777"]
+
+networks:
+  wan:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.77.0/24
+  agent_net:
+    internal: true
+  model_net:
+    internal: true
+
+volumes:
+  node_a_state: {}
+  node_b_state: {}
+
+services:
+  inference:
+    <<: *hardened
+    image: wallfacer/inference:latest
+    networks: [model_net]
+    devices: ["/dev/dri:/dev/dri"]
+    group_add: ["${RENDER_GID:?set RENDER_GID to the host render group id}"]
+    environment:
+      WF_CTX: "4096"
+      WF_GPU_LAYERS: "${WF_GPU_LAYERS:-999}"
+      WF_VERIFY_POLICY: dual-and
+    volumes:
+      - ./runtime-demo/models/current:/models/current:ro
+      - ./runtime-demo/trust/artifact-slh.pub.pem:/trust/artifact-slh.pub.pem:ro
+      - ./runtime-demo/trust/artifact-mldsa.pub.pem:/trust/artifact-mldsa.pub.pem:ro
+
+  gatekeeper:
+    <<: *hardened
+    image: wallfacer/gatekeeper:latest
+    networks: [agent_net, model_net]
+    environment:
+      WF_UPSTREAM: "http://inference:8080"
+      WF_OUTPUT_MODE: block
+      WF_VERIFY_POLICY: dual-and
+    volumes:
+      - ./runtime-demo/policy/policy.json:/etc/wallfacer/policy.json:ro
+      - ./runtime-demo/policy/policy.json.wfsig2:/etc/wallfacer/policy.json.wfsig2:ro
+      - ./runtime-demo/trust/artifact-slh.pub.pem:/trust/artifact-slh.pub.pem:ro
+      - ./runtime-demo/trust/artifact-mldsa.pub.pem:/trust/artifact-mldsa.pub.pem:ro
+
+  node-a:
+    <<: *hardened
+    image: wallfacer/gateway:latest
+    cap_add: [NET_ADMIN]
+    tmpfs: ["/tmp:size=16m", "/run:size=8m"]
+    networks:
+      wan:
+        ipv4_address: 172.31.77.10
+        priority: 1000
+      agent_net:
+        priority: 10
+    environment:
+      WF_PUBLIC_IF: eth0
+      WF_WG_ADDR: 10.77.0.1/24
+      WF_RP_PORT: "9999"
+      WF_KEY_RELAY: radio
+      WF_PQSK_SHA3_256: "${NODE_A_PQSK_SHA3:?set NODE_A_PQSK_SHA3}"
+      WF_PSK_SETTLE: "${WF_PSK_SETTLE:-180}"
+    volumes:
+      - ./runtime-demo/sign/node-a/bundle:/bundle:ro
+      - ./runtime-demo/trust/overlay-slh.pub.pem:/trust/overlay-slh.pub.pem:ro
+      - ./runtime-demo/trust/overlay-mldsa.pub.pem:/trust/overlay-mldsa.pub.pem:ro
+      - ./runtime-demo/secret/node-a/rosenpass:/secret:ro
+      - node_a_state:/var/lib/wallfacer
+
+  door-a:
+    <<: *hardened
+    image: wallfacer/ui-door:latest
+    network_mode: "service:node-a"
+    entrypoint:
+      - /usr/bin/tini
+      - --
+      - socat
+      - TCP-LISTEN:8443,fork,reuseaddr,max-children=16
+      - TCP:gatekeeper:8443
+    mem_limit: 64m
+
+  node-b:
+    <<: *hardened
+    image: wallfacer/gateway:latest
+    cap_add: [NET_ADMIN]
+    tmpfs: ["/tmp:size=16m", "/run:size=8m"]
+    networks:
+      wan:
+        ipv4_address: 172.31.77.20
+    environment:
+      WF_PUBLIC_IF: eth0
+      WF_WG_ADDR: 10.77.0.2/24
+      WF_RP_PORT: "9999"
+      WF_KEY_RELAY: paper-qr
+      WF_PSK_SETTLE: "${WF_PSK_SETTLE:-180}"
+    volumes:
+      - ./runtime-demo/sign/node-b/bundle:/bundle:ro
+      - ./runtime-demo/trust/overlay-slh.pub.pem:/trust/overlay-slh.pub.pem:ro
+      - ./runtime-demo/trust/overlay-mldsa.pub.pem:/trust/overlay-mldsa.pub.pem:ro
+      - ./runtime-demo/secret/node-b/rosenpass:/secret:ro
+      - node_b_state:/var/lib/wallfacer
+
+  probe-wan:
+    <<: *hardened
+    image: wallfacer/c2-probe:latest
+    networks:
+      wan:
+        ipv4_address: 172.31.77.30
+    command: ["sleep", "infinity"]

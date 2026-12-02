@@ -59,10 +59,26 @@ def parse_container_inspect(text: str) -> dict[str, Any]:
             restarts = int(parts[1])
         except ValueError:
             restarts = 0
-        return {"status": parts[0], "restart_count": restarts}
+        out: dict[str, Any] = {"status": parts[0], "restart_count": restarts}
+        if len(parts) >= 3:
+            out["started_at"] = parts[2]
+        return out
     if len(parts) == 1:
         return {"status": parts[0], "restart_count": 0}
     return {"status": "absent", "restart_count": 0}
+
+
+def is_door_stale(node_a_info: dict[str, Any], door_a_info: dict[str, Any]) -> bool:
+    """Finding 5: door-a shares node-a netns; if node-a restarted more recently than door-a, door-a is stuck in old netns."""
+    if node_a_info.get("status") != "running":
+        return False
+    if door_a_info.get("status") != "running":
+        return True
+    na_ts = str(node_a_info.get("started_at") or "")
+    da_ts = str(door_a_info.get("started_at") or "")
+    if na_ts and da_ts:
+        return na_ts > da_ts
+    return False
 
 
 def parse_wg_handshakes(text: str, *, now: float | None = None) -> list[dict[str, Any]]:
@@ -288,8 +304,92 @@ class _NodeTracker:
     sparkline: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=150))  # 5 min @ 2s
 
 
+class GatekeeperAccumulator:
+    """Running gatekeeper decision counters that never plateau at a tail window (Finding 8)."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.by_route: dict[str, int] = {}
+        self.by_decision: dict[str, int] = {
+            "allow": 0,
+            "deny": 0,
+            "flag": 0,
+            "approval_required": 0,
+        }
+        self.deny_reasons: dict[str, int] = {}
+        self.recent: deque[dict[str, Any]] = deque(maxlen=30)
+        self.startup: dict[str, Any] = {}
+        self.last_ts: str = ""
+        self._seen_at_last_ts: set[str] = set()
+
+    def ingest(self, text: str) -> dict[str, Any]:
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line.startswith("{"):
+                idx = line.find("{")
+                if idx < 0:
+                    continue
+                line = line[idx:]
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ts = str(ev.get("ts") or "")
+            if ts and self.last_ts:
+                if ts < self.last_ts:
+                    continue
+                if ts == self.last_ts and line in self._seen_at_last_ts:
+                    continue
+            if ts > self.last_ts:
+                self.last_ts = ts
+                self._seen_at_last_ts = {line}
+            elif ts == self.last_ts and ts:
+                self._seen_at_last_ts.add(line)
+
+            route = str(ev.get("route") or "")
+            if route == "startup":
+                self.startup = {
+                    "merlin": bool(ev.get("merlin")),
+                    "merlin_error": ev.get("merlin_error"),
+                    "tools": ev.get("tools") or [],
+                    "threshold": ev.get("threshold"),
+                    "output_mode": ev.get("output_mode"),
+                }
+                continue
+            if not route:
+                continue
+            self.total += 1
+            self.by_route[route] = self.by_route.get(route, 0) + 1
+            decision = str(ev.get("decision") or "unknown")
+            self.by_decision[decision] = self.by_decision.get(decision, 0) + 1
+            reason = ev.get("reason")
+            if decision != "allow" and isinstance(reason, str) and reason:
+                self.deny_reasons[reason] = self.deny_reasons.get(reason, 0) + 1
+            self.recent.append({
+                "ts": ts,
+                "route": route,
+                "decision": decision,
+                "reason": reason or "",
+                "input": ev.get("input", ""),
+                "tool": ev.get("tool"),
+            })
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "total": self.total,
+            "by_route": dict(self.by_route),
+            "by_decision": dict(self.by_decision),
+            "deny_reasons": dict(self.deny_reasons),
+            "recent": list(self.recent),
+            "startup": dict(self.startup),
+        }
+
+
 class TelemetryCollector:
-    """Polls live container telemetry (perimeter 2s, provenance 5s) without exposing secrets."""
+    """Polls live container telemetry (fast perimeter 2s, slow logs/provenance 5s) without exposing secrets."""
 
     def __init__(
         self,
@@ -308,8 +408,12 @@ class TelemetryCollector:
             "node-a": _NodeTracker(),
             "node-b": _NodeTracker(),
         }
-        self._last_provenance_at = 0.0
+        self._gk_acc = GatekeeperAccumulator()
+        self._last_slow_at = 0.0
+        self._cached_gw_logs: dict[str, dict[str, Any]] = {}
+        self._cached_door_a: dict[str, Any] = {"status": "absent", "restart_count": 0}
         self._cached_provenance: dict[str, Any] = {}
+        self._cached_events: list[dict[str, str]] = []
         self._latest_snapshot: dict[str, Any] = {}
 
     def _cname(self, service: str) -> str:
@@ -398,23 +502,33 @@ class TelemetryCollector:
             "sparkline": list(tracker.sparkline),
         }
 
-    def collect_node(self, node: str, now: float) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    def collect_node(
+        self,
+        node: str,
+        now: float,
+        *,
+        refresh_logs: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
         cname = self._cname(node)
         insp = self._runner.run(
-            ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", cname],
+            ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}", cname],
             step_id="poll",
             timeout=5.0,
             record_audit=False,
         )
         cstate = parse_container_inspect(insp.stdout if insp.rc == 0 else "")
 
-        logs_res = self._runner.run(
-            ["docker", "logs", "--tail", "200", cname],
-            step_id="poll",
-            timeout=5.0,
-            record_audit=False,
-        )
-        gw_log = parse_gateway_logs((logs_res.stdout + "\n" + logs_res.stderr) if logs_res.rc == 0 else "")
+        if refresh_logs or node not in self._cached_gw_logs:
+            logs_res = self._runner.run(
+                ["docker", "logs", "--tail", "200", cname],
+                step_id="poll",
+                timeout=5.0,
+                record_audit=False,
+            )
+            self._cached_gw_logs[node] = parse_gateway_logs(
+                (logs_res.stdout + "\n" + logs_res.stderr) if logs_res.rc == 0 else ""
+            )
+        gw_log = self._cached_gw_logs[node]
 
         nft_hold = {"holddown_on": gw_log["holddown_on"], "rules": []}
         handshakes: list[dict[str, Any]] = []
@@ -466,6 +580,7 @@ class TelemetryCollector:
         perimeter = {
             "status": cstate["status"],
             "restart_count": cstate["restart_count"],
+            "started_at": cstate.get("started_at", ""),
             "bundle_serial": gw_log["bundle_serial"],
             "peer_count": gw_log["peer_count"],
             "key_relay": gw_log["key_relay"],
@@ -480,7 +595,7 @@ class TelemetryCollector:
             "handshakes": handshakes,
             "psks": psk_enriched,
         }
-        return perimeter, tunnel, io_data
+        return perimeter, tunnel, io_data, cstate
 
     def collect_provenance(self) -> dict[str, Any]:
         st = self._state.snapshot()
@@ -542,41 +657,58 @@ class TelemetryCollector:
     def poll_once(self) -> dict[str, Any]:
         now = time.time()
         st = self._state.snapshot()
+        slow_due = (now - self._last_slow_at >= 5.0) or not self._cached_provenance
 
         perim: dict[str, Any] = {}
         tunnel: dict[str, Any] = {}
         wg_io: dict[str, Any] = {}
+        node_cstates: dict[str, dict[str, Any]] = {}
 
         for node in ("node-a", "node-b"):
-            p, t, io = self.collect_node(node, now)
+            p, t, io, cs = self.collect_node(node, now, refresh_logs=slow_due)
             perim[node] = p
             tunnel[node] = t
             wg_io[node] = io
+            node_cstates[node] = cs
 
-        gk_logs = self._runner.run(
-            ["docker", "logs", "--tail", "300", self._cname("gatekeeper")],
-            step_id="poll",
-            timeout=5.0,
-            record_audit=False,
-        )
-        gk_io = parse_gatekeeper_logs(gk_logs.stdout if gk_logs.rc == 0 else "")
+        if slow_due:
+            # Finding 5: inspect door-a StartedAt to detect stale network namespace after node-a restart
+            door_insp = self._runner.run(
+                ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}", self._cname("door-a")],
+                step_id="poll",
+                timeout=5.0,
+                record_audit=False,
+            )
+            self._cached_door_a = parse_container_inspect(door_insp.stdout if door_insp.rc == 0 else "")
 
-        if now - self._last_provenance_at >= 5.0 or not self._cached_provenance:
+            # Finding 8: incremental gatekeeper log ingestion using --since
+            gk_argv = ["docker", "logs"]
+            if self._gk_acc.last_ts:
+                gk_argv += ["--since", self._gk_acc.last_ts]
+            gk_argv.append(self._cname("gatekeeper"))
+            gk_logs = self._runner.run(gk_argv, step_id="poll", timeout=5.0, record_audit=False)
+            if gk_logs.rc == 0:
+                self._gk_acc.ingest(gk_logs.stdout)
+
             self._cached_provenance = self.collect_provenance()
-            self._last_provenance_at = now
 
-        compose_logs = self._runner.run(
-            [
-                "docker", "compose",
-                "-f", str(self._paths.compose_file),
-                "--project-directory", str(self._paths.infra_dir),
-                "logs", "--timestamps", "--tail", "150", "--no-color",
-            ],
-            step_id="poll",
-            timeout=5.0,
-            record_audit=False,
-        )
-        events = parse_merged_logs(compose_logs.stdout if compose_logs.rc == 0 else "")
+            compose_logs = self._runner.run(
+                [
+                    "docker", "compose",
+                    "-f", str(self._paths.compose_file),
+                    "--project-directory", str(self._paths.infra_dir),
+                    "logs", "--timestamps", "--tail", "150", "--no-color",
+                ],
+                step_id="poll",
+                timeout=5.0,
+                record_audit=False,
+            )
+            self._cached_events = parse_merged_logs(compose_logs.stdout if compose_logs.rc == 0 else "")
+            self._last_slow_at = now
+
+        door_stale = is_door_stale(node_cstates.get("node-a", {}), self._cached_door_a)
+        if "node-a" in perim:
+            perim["node-a"]["door_a_stale"] = door_stale
 
         snapshot = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -584,16 +716,17 @@ class TelemetryCollector:
             "steps": st.get("steps", {}),
             "perimeter": {
                 "nodes": perim,
+                "door_a_stale": door_stale,
                 "dark_scan": st.get("last_dark_scan", {}),
             },
             "tunnel": tunnel,
             "data_io": {
                 "wireguard": wg_io,
-                "gatekeeper": gk_io,
+                "gatekeeper": self._gk_acc.snapshot(),
                 "last_probe": st.get("last_probe", {}),
             },
             "provenance": self._cached_provenance,
-            "events": events,
+            "events": self._cached_events,
         }
         with self._lock:
             self._latest_snapshot = snapshot

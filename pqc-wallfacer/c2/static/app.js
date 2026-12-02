@@ -114,8 +114,9 @@
       const st = d.status || "absent";
       const hd = d.holddown_on === false ? badge("HOLD-DOWN OFF", "ok") : badge("HOLD-DOWN ON", "warn");
       const stBadge = badge(st, st === "running" ? "ok" : "err");
+      const doorBadge = d.door_a_stale ? ` ${badge("DOOR-A STALE", "err")}` : "";
       return `<div class="card">
-        <div class="card-title"><span>${esc(n)}</span><span>${stBadge} ${hd}</span></div>
+        <div class="card-title"><span>${esc(n)}</span><span>${stBadge} ${hd}${doorBadge}</span></div>
         <div class="kv-list">
           <span class="kv-k">Restarts</span><span class="kv-v">${esc(d.restart_count ?? 0)}</span>
           <span class="kv-k">Bundle</span><span class="kv-v">serial=${esc(d.bundle_serial ?? "-")} peers=${esc(d.peer_count ?? 0)}</span>

@@ -136,6 +136,7 @@ class StepEngine:
         bind_host: str = "127.0.0.1",
         bind_port: int = 8765,
         project_name: str = "wf-demo",
+        in_server: bool = False,
     ) -> None:
         self.paths = paths
         self.runner = runner
@@ -145,6 +146,7 @@ class StepEngine:
         self._bind_host = bind_host
         self._bind_port = bind_port
         self._project = project_name
+        self._in_server = in_server
         self._ctx: dict[str, Any] = {}
         self.steps: list[StepDef] = self._build_steps()
         self._by_id: dict[str, StepDef] = {s.id: s for s in self.steps}
@@ -341,6 +343,8 @@ class StepEngine:
         return StepOutcome("fail", f"only {avail_gb:.1f} GB free (< 20 GB required)")
 
     def _v_p0_6(self) -> StepOutcome:
+        if self._in_server:
+            return StepOutcome("skipped", f"{self._bind_host}:{self._bind_port} held by this C2 server")
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             s.bind((self._bind_host, self._bind_port))
@@ -525,6 +529,7 @@ class StepEngine:
 
     def _a_p2_1(self) -> StepOutcome | None:
         self.paths.demo_dir.mkdir(parents=True, exist_ok=True)
+        (self.paths.demo_dir / "inbox").mkdir(parents=True, exist_ok=True)
         r = self.runner.run(self._helper_argv("mkdirs"), step_id="P2.1", timeout=30)
         return None if r.rc == 0 else StepOutcome("fail", r.stderr.strip())
 
@@ -674,13 +679,14 @@ class StepEngine:
         return None if r.rc == 0 else StepOutcome("fail", r.stderr.strip()[:300])
 
     def _v_p2_8(self) -> StepOutcome:
-        log_path = self.paths.demo_dir / "keyroll" / "ceremony.json"
-        pdf_path = self.paths.demo_dir / "keyroll" / "ceremony.pdf"
-        if not log_path.is_file() or not pdf_path.is_file():
-            return StepOutcome("fail", "ceremony.pdf or ceremony.json missing")
+        # Finding 3: ceremony.json is written by uid 10001 mode 600; read via helper container.
+        cr = self.runner.run(self._helper_argv("read-ceremony"), step_id="P2.8", timeout=20)
+        if cr.rc != 0 or not cr.stdout.strip():
+            return StepOutcome("fail", f"ceremony.pdf or ceremony.json missing: {cr.stderr.strip()}")
+        raw_json = cr.stdout
         try:
-            doc = json.loads(log_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            doc = json.loads(raw_json)
+        except ValueError as exc:
             return StepOutcome("fail", f"cannot parse ceremony.json: {exc}")
         fps = self.state.get("fingerprints", {})
         keys = doc.get("artifact_keys") or doc.get("keys") or []
@@ -697,8 +703,7 @@ class StepEngine:
                     exp = fps.get("artifact_slh" if "slh" in label else "artifact_mldsa", "")
                     kids.append((str(item["kid"]), exp))
         if len(kids) < 2:
-            # Fallback: extract 8-hex KIDs from JSON text
-            found = re.findall(r'"kid"\s*:\s*"([0-9A-Fa-f]{8})"', log_path.read_text(encoding="utf-8"))
+            found = re.findall(r'"kid"\s*:\s*"([0-9A-Fa-f]{8})"', raw_json)
             if len(found) >= 2:
                 kids = [(found[0], fps.get("artifact_slh", "")), (found[1], fps.get("artifact_mldsa", ""))]
         if len(kids) < 2:
@@ -724,6 +729,11 @@ class StepEngine:
     # ---------- P3 Node keys and virtual paper relay ----------
 
     def _gen_node_keys(self, node: str, step_id: str) -> StepOutcome | None:
+        # Finding 1: Rosenpass v0.2.2 `rp genkey` and `rp pubkey` refuse existing target dirs.
+        # Clean any partial prior output, then mount parents so `rp` creates rosenpass/ and pub/<node>.
+        rc_clean = self.runner.run(self._helper_argv("clean-node-keys", node), step_id=step_id, timeout=15)
+        if rc_clean.rc != 0:
+            return StepOutcome("fail", f"clean-node-keys {node} failed: {rc_clean.stderr.strip()}")
         r1 = self.runner.run(
             [
                 "docker", "run", *HARDENED_RUN,
@@ -743,10 +753,10 @@ class StepEngine:
                 "docker", "run", *HARDENED_RUN,
                 "--user", "0",
                 "-v", f"{self.paths.demo_dir / 'secret' / node}:/s:ro",
-                "-v", f"{self.paths.demo_dir / 'pub' / node}:/p",
+                "-v", f"{self.paths.demo_dir / 'pub'}:/p",
                 "--entrypoint", "rp",
                 "wallfacer/gateway:latest",
-                "pubkey", "/s/rosenpass", "/p",
+                "pubkey", "/s/rosenpass", f"/p/{node}",
             ],
             step_id=step_id,
             timeout=60,
@@ -792,20 +802,22 @@ class StepEngine:
         self.state.set("node_b_pqsk_sha3", hr.stdout.strip().upper())
 
         pw = self._get_or_create_seal_passphrase()
+        # Finding 2: keyroll/relay is owned 0:0 mode 700 so --user 0 without CAP_DAC_OVERRIDE can write.
+        # Temp dir is 0700 (host-protected); pass file is 0444 so uid 0 inside container can read it.
         with tempfile.TemporaryDirectory(prefix="wf-pass-") as td:
             pfile = Path(td) / "pass"
             pfile.write_text(pw + "\n", encoding="utf-8")
-            os.chmod(pfile, 0o600)
+            os.chmod(pfile, 0o444)
             r = self.runner.run(
                 [
                     "docker", "run", *HARDENED_RUN,
                     "--user", "0",
                     "-v", f"{self.paths.demo_dir / 'secret'}:/secret:ro",
-                    "-v", f"{self.paths.demo_dir / 'keyroll'}:/keyroll",
+                    "-v", f"{self.paths.demo_dir / 'keyroll' / 'relay'}:/keyroll-relay",
                     "-v", f"{pfile}:/run/pass:ro",
                     "wallfacer/keyroll:latest",
                     "wf-keyroll", "encode", "/secret/node-b/rosenpass/pqsk",
-                    "-o", "/keyroll/node-b-pqsk.pdf",
+                    "-o", "/keyroll-relay/node-b-pqsk.pdf",
                     "--node", "node-b",
                     "--allow-secret", "--seal",
                     "--passphrase-file", "/run/pass",
@@ -818,10 +830,11 @@ class StepEngine:
         return None
 
     def _v_p3_4(self) -> StepOutcome:
-        pdf = self.paths.demo_dir / "keyroll" / "node-b-pqsk.pdf"
-        if pdf.is_file() and pdf.stat().st_size > 1000:
-            return StepOutcome("pass", f"node-b-pqsk.pdf created ({pdf.stat().st_size} bytes)")
-        return StepOutcome("fail", "node-b-pqsk.pdf missing or empty")
+        r = self.runner.run(self._helper_argv("stat-relay-pdf"), step_id="P3.4", timeout=15)
+        parts = r.stdout.strip().split()
+        if r.rc == 0 and len(parts) >= 1 and parts[0].isdigit() and int(parts[0]) > 1000:
+            return StepOutcome("pass", f"node-b-pqsk.pdf created ({parts[0]} bytes)")
+        return StepOutcome("fail", f"node-b-pqsk.pdf missing or empty: {r.stderr.strip()}")
 
     def _a_p3_5(self) -> StepOutcome | None:
         r = self.runner.run(self._helper_argv("stash-pqsk", "node-b"), step_id="P3.5", timeout=15)
@@ -839,15 +852,15 @@ class StepEngine:
         with tempfile.TemporaryDirectory(prefix="wf-pass-") as td:
             pfile = Path(td) / "pass"
             pfile.write_text(pw + "\n", encoding="utf-8")
-            os.chmod(pfile, 0o600)
+            os.chmod(pfile, 0o444)
             r = self.runner.run(
                 [
                     "docker", "run", *HARDENED_RUN,
-                    "--user", "10001",
-                    "-v", f"{self.paths.demo_dir / 'keyroll'}:/keyroll:ro",
+                    "--user", "0",
+                    "-v", f"{self.paths.demo_dir / 'keyroll' / 'relay'}:/keyroll-relay:ro",
                     "-v", f"{pfile}:/run/pass:ro",
                     "wallfacer/keyroll:latest",
-                    "wf-keyroll", "verify", "/keyroll/node-b-pqsk.pdf",
+                    "wf-keyroll", "verify", "/keyroll-relay/node-b-pqsk.pdf",
                     "--expect", expect,
                     "--passphrase-file", "/run/pass",
                 ],
@@ -864,16 +877,16 @@ class StepEngine:
         with tempfile.TemporaryDirectory(prefix="wf-pass-") as td:
             pfile = Path(td) / "pass"
             pfile.write_text(pw + "\n", encoding="utf-8")
-            os.chmod(pfile, 0o600)
+            os.chmod(pfile, 0o444)
             r = self.runner.run(
                 [
                     "docker", "run", *HARDENED_RUN,
                     "--user", "0",
-                    "-v", f"{self.paths.demo_dir / 'keyroll'}:/keyroll:ro",
+                    "-v", f"{self.paths.demo_dir / 'keyroll' / 'relay'}:/keyroll-relay:ro",
                     "-v", f"{self.paths.demo_dir / 'secret'}:/secret",
                     "-v", f"{pfile}:/run/pass:ro",
                     "wallfacer/keyroll:latest",
-                    "wf-keyroll", "decode", "/keyroll/node-b-pqsk.pdf",
+                    "wf-keyroll", "decode", "/keyroll-relay/node-b-pqsk.pdf",
                     "-o", "/secret/node-b/rosenpass/pqsk",
                     "--expect", expect,
                     "--write-checksum",
@@ -896,16 +909,16 @@ class StepEngine:
         with tempfile.TemporaryDirectory(prefix="wf-pass-") as td:
             pfile = Path(td) / "pass"
             pfile.write_text(wrong_pw + "\n", encoding="utf-8")
-            os.chmod(pfile, 0o600)
+            os.chmod(pfile, 0o444)
             r = self.runner.run(
                 [
                     "docker", "run", *HARDENED_RUN,
-                    "--user", "10001",
-                    "-v", f"{self.paths.demo_dir / 'keyroll'}:/keyroll:ro",
+                    "--user", "0",
+                    "-v", f"{self.paths.demo_dir / 'keyroll' / 'relay'}:/keyroll-relay:ro",
                     "-v", f"{pfile}:/run/pass:ro",
                     "wallfacer/keyroll:latest",
                     "sh", "-c",
-                    "wf-keyroll decode /keyroll/node-b-pqsk.pdf -o /tmp/bad.key --passphrase-file /run/pass; "
+                    "wf-keyroll decode /keyroll-relay/node-b-pqsk.pdf -o /tmp/bad.key --passphrase-file /run/pass; "
                     "rc=$?; [ ! -e /tmp/bad.key ] || exit 99; exit $rc",
                 ],
                 step_id="P3.8",
@@ -1352,9 +1365,13 @@ class StepEngine:
     # ---------- P9 Tunnel and hold-down release ----------
 
     def _v_p9_1(self) -> StepOutcome:
+        # Finding 4: production gateway does not set persistent-keepalive, so WireGuard performs
+        # its first handshake on the first tunnel packet (verified in P10.2). Here we verify both
+        # nodes have the WireGuard peer configured on rosenpass0 (and report handshake if present).
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             ok_both = True
+            has_hs = True
             for node in ("node-a", "node-b"):
                 r = self.runner.run(
                     ["docker", "exec", self._cname(node), "wg", "show", "rosenpass0", "latest-handshakes"],
@@ -1363,13 +1380,17 @@ class StepEngine:
                     record_audit=False,
                 )
                 hs = parse_wg_handshakes(r.stdout) if r.rc == 0 else []
-                if not hs or not all(p["handshake_ts"] > 0 for p in hs):
+                if not hs:
                     ok_both = False
                     break
+                if not all(p["handshake_ts"] > 0 for p in hs):
+                    has_hs = False
             if ok_both:
-                return StepOutcome("pass", "non-zero WireGuard handshake on both nodes")
+                if has_hs:
+                    return StepOutcome("pass", "WireGuard peer configured and non-zero handshake on both nodes")
+                return StepOutcome("pass", "WireGuard peer configured on both nodes (handshake triggers on first traffic in P10.2)")
             time.sleep(2)
-        return StepOutcome("fail", "WireGuard handshakes did not establish within 60s")
+        return StepOutcome("fail", "WireGuard peer did not appear on rosenpass0 within 60s")
 
     def _get_node_psk_hashes(self, node: str, step_id: str) -> list[dict[str, Any]]:
         r = self.runner.run(
@@ -1468,9 +1489,20 @@ class StepEngine:
         except ValueError:
             return StepOutcome("fail", f"invalid probe output: {r.stdout} {r.stderr}")
         self._ctx["probe_tcp"] = doc
-        if doc.get("ok") and float(doc.get("latency_ms", 9999)) < 1000.0:
-            return StepOutcome("pass", f"TCP 10.77.0.1:8443 connected in {doc['latency_ms']}ms")
-        return StepOutcome("fail", f"TCP connect failed or slow: {doc}")
+        if not (doc.get("ok") and float(doc.get("latency_ms", 9999)) < 1000.0):
+            return StepOutcome("fail", f"TCP connect failed or slow: {doc}")
+        # Finding 4: Verify non-zero WireGuard handshake on both nodes right after first tunnel traffic.
+        for node in ("node-a", "node-b"):
+            hr = self.runner.run(
+                ["docker", "exec", self._cname(node), "wg", "show", "rosenpass0", "latest-handshakes"],
+                step_id="P10.2",
+                timeout=10,
+                record_audit=False,
+            )
+            hs = parse_wg_handshakes(hr.stdout) if hr.rc == 0 else []
+            if not hs or not all(p["handshake_ts"] > 0 for p in hs):
+                return StepOutcome("fail", f"TCP connected but {node} WireGuard handshake is still zero")
+        return StepOutcome("pass", f"TCP 10.77.0.1:8443 connected in {doc['latency_ms']}ms; WG handshakes active on both nodes")
 
     def _v_p10_3(self) -> StepOutcome:
         r1 = self.runner.run(self._probe_node_b_argv("http-get", "http://10.77.0.1:8443/healthz"), step_id="P10.3", timeout=20)
@@ -1678,17 +1710,18 @@ class StepEngine:
                 break
             time.sleep(2)
 
-        # Always restore SERIAL=2 and restart node-a
+        # Always restore SERIAL=2 and restart node-a + door-a (Finding 5: door-a shares node-a netns)
         self.runner.run(self._helper_argv("bundle", "node-a", "2", "node-b - 10.77.0.2/32"), step_id="P11.7", timeout=20)
         self.runner.run(self._pki_argv("wf-sign", "--role", "bundle", "/sign/node-a/bundle",
                                        "/pki/keys/overlay-slh.key", "/pki/keys/overlay-mldsa.key",
                                        extra_mounts=[f"{self.paths.demo_dir / 'sign'}:/sign"]), step_id="P11.7", timeout=60)
         self.runner.run(self._helper_argv("own-bundles"), step_id="P11.7", timeout=20)
         self.runner.run(["docker", "restart", self._cname("node-a")], step_id="P11.7", timeout=30)
+        self.runner.run(["docker", "restart", self._cname("door-a")], step_id="P11.7", timeout=30)
 
         if not refused:
             return StepOutcome("fail", f"rollback refusal not observed (restarts {restarts_before}->{restarts_after})")
-        return StepOutcome("pass", f"rollback refused (restarts {restarts_before}->{restarts_after}); restored SERIAL=2")
+        return StepOutcome("pass", f"rollback refused (restarts {restarts_before}->{restarts_after}); restored SERIAL=2 and restarted door-a")
 
     def _v_p11_8(self) -> StepOutcome:
         # Stale PSK test (confirm, ~6 min): pause node-b, wait >300s for holddown ON (stale), unpause, wait for holddown OFF.

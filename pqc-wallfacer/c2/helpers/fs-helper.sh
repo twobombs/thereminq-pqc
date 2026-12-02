@@ -26,18 +26,21 @@ check_serial() {
 }
 
 cmd_mkdirs() {
+    # Note (Finding 1): Do NOT pre-create secret/<node>/rosenpass or pub/<node>;
+    # Rosenpass v0.2.2 `rp genkey` and `rp pubkey` refuse existing directories.
+    # Note (Finding 2): keyroll/relay is owned 0:0 mode 700 for root-run wf-keyroll
+    # (which has --cap-drop ALL and therefore no CAP_DAC_OVERRIDE).
+    # Note (Finding 7): inbox/ is created by the host user before mkdirs; never chown it to root.
     mkdir -p \
         "$DEMO/pki" \
         "$DEMO/trust" \
-        "$DEMO/secret/node-a/rosenpass" \
-        "$DEMO/secret/node-b/rosenpass" \
+        "$DEMO/secret/node-a" \
         "$DEMO/secret/node-b/original" \
-        "$DEMO/pub/node-a" \
-        "$DEMO/pub/node-b" \
+        "$DEMO/pub" \
         "$DEMO/sign/node-a/bundle" \
         "$DEMO/sign/node-b/bundle" \
         "$DEMO/keyroll" \
-        "$DEMO/inbox" \
+        "$DEMO/keyroll/relay" \
         "$DEMO/models/current" \
         "$DEMO/policy" \
         "$DEMO/tamper" \
@@ -60,10 +63,7 @@ cmd_mkdirs() {
     chmod 0755 \
         "$DEMO/trust" \
         "$DEMO/pub" \
-        "$DEMO/pub/node-a" \
-        "$DEMO/pub/node-b" \
         "$DEMO/keyroll" \
-        "$DEMO/inbox" \
         "$DEMO/models" \
         "$DEMO/models/current" \
         "$DEMO/policy" \
@@ -75,13 +75,14 @@ cmd_mkdirs() {
         "$DEMO/tamper" \
         "$DEMO/c2"
 
+    chown 0:0 "$DEMO/keyroll/relay" "$DEMO/pub"
+    chmod 0700 "$DEMO/keyroll/relay"
+
     chown -R 0:0 "$DEMO/secret"
     chmod 0700 \
         "$DEMO/secret" \
         "$DEMO/secret/node-a" \
-        "$DEMO/secret/node-a/rosenpass" \
         "$DEMO/secret/node-b" \
-        "$DEMO/secret/node-b/rosenpass" \
         "$DEMO/secret/node-b/original"
     echo "fs-helper: directory tree initialized"
 }
@@ -99,6 +100,28 @@ cmd_publish_trust() {
         chmod 0644 "$DEMO/trust/$f"
     done
     echo "fs-helper: published 4 trust anchors to $DEMO/trust"
+}
+
+cmd_read_ceremony() {
+    # Ceremony JSON holds only public key fingerprints and KIDs, never private keys.
+    pdf="$DEMO/keyroll/ceremony.pdf"
+    log="$DEMO/keyroll/ceremony.json"
+    [ -s "$pdf" ] || die "missing or empty $pdf"
+    [ -s "$log" ] || die "missing or empty $log"
+    cat "$log"
+}
+
+cmd_stat_relay_pdf() {
+    pdf="$DEMO/keyroll/relay/node-b-pqsk.pdf"
+    [ -f "$pdf" ] || die "missing $pdf"
+    stat -c '%s %u %a' "$pdf"
+}
+
+cmd_clean_node_keys() {
+    node=${1:?node required}
+    check_node "$node"
+    rm -rf "$DEMO/secret/$node/rosenpass" "$DEMO/pub/$node"
+    echo "fs-helper: cleaned partial key dirs for $node"
 }
 
 cmd_stat_node_keys() {
@@ -307,6 +330,9 @@ case "$sub" in
     mkdirs)               cmd_mkdirs "$@" ;;
     stat-pki)             cmd_stat_pki "$@" ;;
     publish-trust)        cmd_publish_trust "$@" ;;
+    read-ceremony)        cmd_read_ceremony "$@" ;;
+    stat-relay-pdf)       cmd_stat_relay_pdf "$@" ;;
+    clean-node-keys)      cmd_clean_node_keys "$@" ;;
     stat-node-keys)       cmd_stat_node_keys "$@" ;;
     hash-pqsk)            cmd_hash_pqsk "$@" ;;
     stash-pqsk)           cmd_stash_pqsk "$@" ;;

@@ -51,12 +51,14 @@ def _build_runtime(args: argparse.Namespace) -> tuple[C2Paths, CommandRunner, St
     state = StateStore(paths.state_file, paths.demo_env_file)
     if getattr(args, "psk_settle", None) is not None:
         state.set("psk_settle_s", validate_psk_settle(int(args.psk_settle)))
+    in_server = getattr(args, "cmd", "") == "serve"
     engine = StepEngine(
         paths,
         runner,
         state,
-        on_update=_print_step if getattr(args, "cmd", "") != "serve" else None,
+        on_update=None if in_server else _print_step,
         cpu_only=bool(getattr(args, "cpu", False)),
+        in_server=in_server,
     )
     return paths, runner, state, engine
 

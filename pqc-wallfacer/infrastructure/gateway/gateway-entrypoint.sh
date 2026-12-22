@@ -16,7 +16,7 @@
 set -euo pipefail
 
 : "${WF_PUBLIC_IF:?set WF_PUBLIC_IF to the internet-facing interface}"
-: "${WF_WG_ADDR:?set WF_WG_ADDR, e.g. 10.77.0.1/24}"
+WF_VPN_BACKEND=${WF_VPN_BACKEND:-rosenpass} # rosenpass (default) or openvpn (legacy option)
 WF_LISTEN_ADDR=${WF_LISTEN_ADDR:-0.0.0.0}
 WF_RP_PORT=${WF_RP_PORT:-9999}
 WF_WG_PORT=$((WF_RP_PORT + 1))            # rp always uses rosenpass port + 1 for WireGuard
@@ -53,7 +53,24 @@ case "$WF_KEY_RELAY" in
     *) die "unsupported WF_KEY_RELAY='$WF_KEY_RELAY' (expected 'radio' or 'paper-qr')" ;;
 esac
 
-[ -d "$WF_SECRET" ] || die "Rosenpass secret dir $WF_SECRET missing (generate with 'rp genkey' or decode paper QR roll with 'wf-keyroll decode')"
+case "$WF_VPN_BACKEND" in
+    rosenpass|openvpn) ;;
+    *) die "unsupported WF_VPN_BACKEND='$WF_VPN_BACKEND' (expected 'rosenpass' or 'openvpn')" ;;
+esac
+
+[ -d "$WF_SECRET" ] || die "secret dir $WF_SECRET missing (generate with 'rp genkey', OpenVPN provisioning, or decode paper QR roll with 'wf-keyroll decode')"
+
+if [ "$WF_VPN_BACKEND" = "openvpn" ]; then
+    OVPN_BACKEND="/usr/local/bin/gateway-openvpn.sh"
+    [ -f "$OVPN_BACKEND" ] || OVPN_BACKEND="$(dirname "$0")/gateway-openvpn.sh"
+    [ -f "$OVPN_BACKEND" ] || die "missing OpenVPN backend script $OVPN_BACKEND"
+    # shellcheck source=/dev/null
+    . "$OVPN_BACKEND"
+    run_openvpn_gateway
+    exit $?
+fi
+
+: "${WF_WG_ADDR:?set WF_WG_ADDR, e.g. 10.77.0.1/24}"
 
 verify_pqsk() {
     local pqsk="$WF_SECRET/pqsk"

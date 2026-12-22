@@ -1,0 +1,23 @@
+# Wallfacer isolated OpenSSL configuration for OpenVPN legacy-compat mode ONLY.
+# Installed solely in wallfacer/gateway (/etc/wallfacer/openssl-legacy-vpn.cnf),
+# never in wallfacer/base or enclave-internal services.
+#
+# Activated ONLY when WF_VPN_BACKEND=openvpn, WF_OVPN_PROFILE=legacy-compat,
+# and WF_ALLOW_LEGACY_CRYPTO=1 are all explicitly set.
+# Prefers hybrid PQC groups (SecP384r1MLKEM1024 / X25519MLKEM768) when both
+# peers support them, falling back to strong classical ECDHE and AEAD-only
+# cipher suites for legacy OpenVPN 2.5/2.6 clients without OpenSSL 3.5.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_sect
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+MinProtocol = TLSv1.2
+Groups = SecP384r1MLKEM1024:X25519MLKEM768:X25519:secp384r1:prime256v1
+CipherString = ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
+Ciphersuites = TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256

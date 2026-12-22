@@ -1,0 +1,30 @@
+# Optional Docker Compose override enabling OpenVPN on wallfacer/gateway for legacy requirements.
+# Usage:
+#   WF_SECRET_DIR=./runtime/secret/openvpn docker compose -f compose.yaml -f compose.openvpn.yaml up -d
+#
+# By default WF_OVPN_PROFILE=pqc enforces TLS 1.3 + SecP384r1MLKEM1024 + ML-DSA-87/SLH-DSA certs
+# + mandatory tls-crypt-v2 + crl-verify + ccd-exclusive.
+# For legacy OpenVPN 2.5/2.6 clients without OpenSSL 3.5, explicitly set BOTH:
+#   WF_OVPN_PROFILE=legacy-compat
+#   WF_ALLOW_LEGACY_CRYPTO=1
+
+services:
+  gateway:
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    environment:
+      WF_VPN_BACKEND: openvpn
+      WF_OVPN_ROLE: ${WF_OVPN_ROLE:-server}
+      WF_OVPN_PROFILE: ${WF_OVPN_PROFILE:-pqc}
+      WF_ALLOW_LEGACY_CRYPTO: ${WF_ALLOW_LEGACY_CRYPTO:-0}
+      WF_OVPN_PROTO: ${WF_OVPN_PROTO:-udp}
+      WF_OVPN_PORT: ${WF_OVPN_PORT:-1194}
+      WF_OVPN_DEV: ${WF_OVPN_DEV:-wfovpn0}
+      WF_OVPN_ADDR: ${WF_OVPN_ADDR:-10.77.0.1/24}
+      WF_OVPN_TLS_CRYPT_MODE: ${WF_OVPN_TLS_CRYPT_MODE:-v2}
+      WF_OVPN_REQUIRE_CRL: ${WF_OVPN_REQUIRE_CRL:-1}
+      WF_OVPN_RENEG_SEC: ${WF_OVPN_RENEG_SEC:-1800}
+      WF_OVPN_KEY_SHA3_256: ${WF_OVPN_KEY_SHA3_256:-}
+      WF_OVPN_TLS_CRYPT_SHA3_256: ${WF_OVPN_TLS_CRYPT_SHA3_256:-}
+      WF_TLS_KEX_PROFILE: ${WF_TLS_KEX_PROFILE:-mlkem1024}
+      WF_ENABLE_OQS_PROVIDER: ${WF_ENABLE_OQS_PROVIDER:-0}

@@ -334,6 +334,48 @@ cmd_sign_csr() {   # csr out.crt [days]
     echo "wf-ca: issued $out ($alg, valid $days days)"
 }
 
+cmd_sign_vpn_csr() {   # <server|client> <csr> <out.crt> [days]
+    role=${1:?role (server|client) required}; csr=${2:?CSR required}; out=${3:?output path required}; days=${4:-$LEAF_MAX_DAYS}
+    case "$role" in
+        server) eku="serverAuth"; purpose="sslserver" ;;
+        client) eku="clientAuth"; purpose="sslclient" ;;
+        *) die "VPN role must be 'server' or 'client' (got '$role')" ;;
+    esac
+    need_openssl_35
+    [ "$days" -ge 1 ] && [ "$days" -le "$LEAF_MAX_DAYS" ] || die "leaf lifetime capped at 1..$LEAF_MAX_DAYS days (PKI-07)"
+    [ -f "$PKI/tls/ca.cnf" ] || die "no Enclave intermediate; run init-tls first"
+    ossl req -provider default -in "$csr" -verify -noout >/dev/null 2>&1 || die "CSR self-signature invalid"
+    alg=$(csr_alg "$csr")
+    case "$alg" in
+        SLH-DSA-SHA2-256s|ML-DSA-87) ;;
+        *) die "CSR key must be SLH-DSA-SHA2-256s or ML-DSA-87 (got '${alg:-unknown}'; low-rank and classical keys refused)" ;;
+    esac
+    first_dns=$(csr_first_dns "$csr")
+    ext=$(mktemp)
+    trap 'rm -f "$ext"' EXIT INT TERM
+    cat > "$ext" <<EOF
+[ wf_vpn_leaf ]
+basicConstraints       = critical,CA:FALSE
+keyUsage               = critical,digitalSignature
+extendedKeyUsage       = $eku
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid
+EOF
+    ossl ca -provider default -batch -config "$PKI/tls/ca.cnf" -extfile "$ext" -extensions wf_vpn_leaf -days "$days" -in "$csr" -out "$out" -notext
+    rm -f "$ext"
+    trap - EXIT INT TERM
+    if [ -n "$first_dns" ]; then
+        ossl verify -provider default -x509_strict -purpose "$purpose" -verify_hostname "$first_dns" \
+            -CAfile "$PKI/root/root.crt" -untrusted "$PKI/tls/int.crt" "$out" >/dev/null \
+            || die "issued VPN $role certificate failed x509_strict + $purpose + hostname verification against SLH-DSA Cold Root A"
+    else
+        ossl verify -provider default -x509_strict -purpose "$purpose" \
+            -CAfile "$PKI/root/root.crt" -untrusted "$PKI/tls/int.crt" "$out" >/dev/null \
+            || die "issued VPN $role certificate failed x509_strict + $purpose verification against SLH-DSA Cold Root A"
+    fi
+    echo "wf-ca: issued VPN $role cert $out ($alg, valid $days days)"
+}
+
 cmd_revoke() {   # crt
     crt=${1:?certificate required}
     need_openssl_35
@@ -409,6 +451,7 @@ wf-ca — Wallfacer private PQC PKI (OpenSSL 3.5, Rev 2 Dual-Family Hardening)
   init-tls <CN>                                     pure SLH-DSA-SHA2-256s Enclave Int CA (3y)    PKI-03
   cross-sign-web-int <csr> <out> --permit-dns <d>   cross-sign Web ML-DSA Int CA under SLH Root   Rev 2 Rec 2
   sign-csr <csr> <out> [days]                       enclave leaf (SLH-DSA-SHA2-256s/ML-DSA-87)    PKI-04, PKI-07
+  sign-vpn-csr <server|client> <csr> <out> [days]   single-EKU VPN leaf (serverAuth/clientAuth)     OpenVPN option
   revoke <crt> | crl                                revoke leaf and regenerate CRL                PKI-08
   signing-key <name>                                dual SLH-DSA-SHA2-256s + ML-DSA-87 keys       PRV-01, Rev 2
   kem-key <name>                                    internal ML-KEM-1024 (k=4) keypair            Rev 2 Layer 2
@@ -423,6 +466,7 @@ case "$sub" in
     init-tls|init-enclave-ca)        cmd_init_tls "$@" ;;
     cross-sign-web-int)              cmd_cross_sign_web_int "$@" ;;
     sign-csr)                        cmd_sign_csr "$@" ;;
+    sign-vpn-csr)                    cmd_sign_vpn_csr "$@" ;;
     revoke)                          cmd_revoke "$@" ;;
     crl)                             cmd_crl ;;
     signing-key)                     cmd_signing_key "$@" ;;

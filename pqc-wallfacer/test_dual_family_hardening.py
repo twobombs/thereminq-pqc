@@ -123,6 +123,7 @@ class ShellSyntaxGateTests(unittest.TestCase):
         ]
         bash_scripts = [
             INFRA / "gateway" / "gateway-entrypoint.sh",
+            INFRA / "gateway" / "gateway-openvpn.sh",
             WEB_INGRESS / "bin" / "pqc-eval",
             WEB_INGRESS / "tests" / "edge-e2e.sh",
             WEB_INGRESS / "tests" / "webconf-e2e.sh",

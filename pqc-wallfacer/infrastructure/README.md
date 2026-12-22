@@ -9,7 +9,7 @@ Container images for the first build phases of the Wallfacer requirements (roots
 | `wallfacer/base` | OpenSSL 3.5 policy (`SecP384r1MLKEM1024` default, optional `FrodoKEM-1344` via `oqs-provider`), `wf-verify` v2, `wf-tls-policy`, uid 10001 `wf` | debian:trixie-slim | — | PKI-01, PKI-05, PRV-05, Rev 2 |
 | `wallfacer/pki` | Offline CA (`wf-ca`, `SLH-DSA-SHA2-256s` sole enclave cold root, `ML-KEM-1024`) and dual-family signer (`wf-sign` v2: `SLH-DSA-SHA2-256s` + `ML-DSA-87`) | base | none | PKI-02..09, PRV-01..04, MSH-05, Rev 2 |
 | `wallfacer/keyroll` | Offline paper QR key-roll & dual-family ceremony (`wf-keyroll`) — radio/IP alternative for PQC private & public keys and cold root fingerprints | base + Python 3 venv (`segno`, `reportlab`, `zxing-cpp`, `cryptography`) | none | MSH-04, OOB key relay, Rev 2 |
-| `wallfacer/gateway` | WireGuard + Rosenpass, nftables default drop, PSK hold-down, dual-family bundle verify (`--role bundle`), paper-QR key verify | base + Rosenpass built from tag | host | NET-01..09, MSH-01..06, MSH-12, Rev 2 |
+| `wallfacer/gateway` | WireGuard + Rosenpass (default) or optional OpenVPN 2.6 (`WF_VPN_BACKEND=openvpn`), nftables default drop, PSK hold-down, dual-family bundle verify (`--role bundle`), paper-QR key verify | base + Rosenpass built from tag + OpenVPN 2.6 | host | NET-01..09, MSH-01..06, MSH-12, Rev 2 |
 | `wallfacer/gatekeeper` | Allow-list, LLM firewall, Merlin on CPU, chat proxy, mandatory dual-family `policy.json` check (`--role config`) | base + Python 3.13 venv | `agent_net`, `model_net` | GATE-01..08, FW-01..04, FW-08, Rev 2 |
 | `wallfacer/inference` | llama.cpp server on Vulkan, fail-closed dual-family GGUF loader (`wf-verify --role gguf`) | base + llama.cpp built from tag | `model_net` | CMP-01, CMP-02, CMP-09, PRV-05, WF-02, Rev 2 |
 | `wallfacer/ui` | ThereminQ Jupyter desktop: noVNC, Jupyter, VS Code, PyQrack | `twobombs/thereminq-tensors:jupyter` by digest | `ui_int` | CMP-01, CMP-03, CMP-07 |
@@ -30,6 +30,9 @@ Container images for the first build phases of the Wallfacer requirements (roots
 | `THEREMINQ_JUPYTER_IMAGE` | ui | none (required) | `twobombs/thereminq-tensors:jupyter@sha256:…`; `build.sh` refuses a tag without digest |
 | `WF_VERIFY_POLICY` | gateway, inference, gatekeeper | `dual-and` | `dual-and` (steady-state `SLH-DSA-SHA2-256s` + `ML-DSA-87` AND-combiner) or `hash-only` (zero-resign emergency `SLH-DSA-SHA2-256s` fallback) |
 | `WF_TLS_KEX_PROFILE` | enclave internal TLS | `mlkem1024` | `mlkem1024` (`SecP384r1MLKEM1024`, $k=4$) or `frodokem1344` (requires `ENABLE_OQS_PROVIDER=1` + `WF_ENABLE_OQS_PROVIDER=1`) |
+| `WF_VPN_BACKEND` | gateway runtime | `rosenpass` | `rosenpass` (default WireGuard + Rosenpass) or `openvpn` (legacy option via `compose.openvpn.yaml`) |
+| `WF_OVPN_PROFILE` | gateway (OpenVPN) | `pqc` | `pqc` (TLS 1.3 + `SecP384r1MLKEM1024` + `ML-DSA-87`/`SLH-DSA`) or `legacy-compat` (requires `WF_ALLOW_LEGACY_CRYPTO=1`) |
+| `WF_OVPN_ROLE` | gateway (OpenVPN) | `server` | `server` (enclave gateway) or `client` (site-to-site / peer gateway) |
 | `WF_KEY_RELAY` | gateway runtime | `radio` | `radio` (default) or `paper-qr` (enforces `0600`/`0400` mode and SHA3-256 verification on `/secret/pqsk`) |
 | `WF_PQSK_SHA3_256` | gateway runtime | empty | Optional SHA3-256 hex pin for `/secret/pqsk` (falls back to `/secret/pqsk.sha3_256` from `wf-keyroll decode --write-checksum`) |
 
@@ -81,6 +84,33 @@ When the LoRa / Reticulum radio network is unavailable, denied, or disallowed fo
 | E | Receiving enclave host | Set `WF_KEY_RELAY=paper-qr` (and optionally `WF_PQSK_SHA3_256=<KEY-SHA3-256>`) in `.env`, shred the printed sheets, and start the enclave with `docker compose up -d`. |
 
 On startup, `gateway-entrypoint.sh` refuses to start Rosenpass if `WF_KEY_RELAY=paper-qr` and `/secret/pqsk` is missing, has permissions wider than `600`/`400`, or fails the SHA3-256 check against `WF_PQSK_SHA3_256` / `/secret/pqsk.sha3_256`. The same `wf-keyroll` workflow also handles PKI private keys under `/pki/keys/`, dual-family ceremony sheets (`wf-keyroll ceremony`), and static public keys (`/sign/bundle/peers/<name>/pqpk`). See [`../README-paper-keyroll.md`](../README-paper-keyroll.md) for sheet counts and scanning guidance.
+
+## Legacy VPN option: OpenVPN (`WF_VPN_BACKEND=openvpn`)
+
+WireGuard + Rosenpass remains the default Layer 1 perimeter. When legacy compliance, TCP/443 firewall traversal, or a host lacking the `wireguard` kernel module requires OpenVPN, switch `wallfacer/gateway` via `compose.openvpn.yaml` (`/dev/net/tun` required instead of the `wireguard` module):
+
+| Profile (`WF_OVPN_PROFILE`) | Use case | TLS & KEX | Certificates | Control-channel PSK | Data cipher & revocation |
+| --- | --- | --- | --- | --- | --- |
+| `pqc` *(default)* | Protocol/transport/kernel legacy requirement; endpoints run OpenVPN 2.6 + OpenSSL 3.5 | TLS 1.3 only, `SecP384r1MLKEM1024` (or `FrodoKEM-1344` via `wf-tls-policy`) | `ML-DSA-87` or `SLH-DSA-SHA2-256s` from `wf-ca sign-vpn-csr` (all CA chain certs must be PQC) | Mandatory 256-bit `tls-crypt-v2` (or `v1`) | `AES-256-GCM:CHACHA20-POLY1305`, `dh none`, `crl-verify`, `ccd-exclusive` |
+| `legacy-compat` *(requires `WF_ALLOW_LEGACY_CRYPTO=1`)* | Legacy OpenVPN 2.5/2.6 clients without OpenSSL 3.5 / PQC support | TLS 1.2/1.3 via isolated `/etc/wallfacer/openssl-legacy-vpn.cnf`, hybrid-preferred PQC-to-ECDHE fallback | ECDSA (`P-256`/`P-384`/`P-521`), Ed25519/Ed448, or RSA ≥ 3072 from an isolated legacy CA (never Cold Root A) | Mandatory 256-bit `tls-crypt-v2` (or `v1`) | `AES-256-GCM:CHACHA20-POLY1305`, `dh none`, `crl-verify`, `ccd-exclusive` |
+
+Both profiles keep the dual-family PQC bundle check (`wf-verify --role bundle`), monotonic `SERIAL` rollback guard, default-drop `nftables` ruleset (opening only the configured UDP/TCP OpenVPN port in `server` role, and none on `client` role), mode `0600`/`0400` + optional SHA3-256 key verification, and tunnel hold-down until `wfovpn0` has an active IPv4 tunnel address.
+
+### Provisioning & running (`pqc` profile)
+
+1. Generate single-purpose VPN CSRs (`ML-DSA-87`) and sign on the offline CA host:
+   - `wf-ca sign-vpn-csr server server.csr server.crt 14` (`serverAuth` EKU only)
+   - `wf-ca sign-vpn-csr client client.csr client.crt 14` (`clientAuth` EKU only)
+   - `wf-ca crl` (creates `/pki/tls/crl.pem`)
+2. Generate `tls-crypt-v2` keys (can also be relayed off-radio with `wf-keyroll encode --allow-secret --seal`):
+   - `openvpn --genkey tls-crypt-v2-server runtime/secret/openvpn/tls-crypt-v2.key`
+   - `openvpn --tls-crypt-v2 runtime/secret/openvpn/tls-crypt-v2.key --genkey tls-crypt-v2-client client-tc.key`
+3. Build the dual-signed peer bundle under `runtime/bundle/` containing `SERIAL`, `ca-chain.pem`, `crl.pem`, and `peers.conf` (`<client-cn> <static-ip>` for `server` role, or `<server-cn> <host:port>` for `client` role), then run `wf-sign --role bundle /sign/bundle /pki/keys/overlay-slh.key /pki/keys/overlay-mldsa.key`.
+4. Place `server.crt`, `server.key` (mode `0600`), and `tls-crypt-v2.key` (mode `0600`) in `runtime/secret/openvpn/` and launch:
+   ```sh
+   WF_SECRET_DIR=./runtime/secret/openvpn docker compose -f compose.yaml -f compose.openvpn.yaml up -d
+   ```
+   See [`gateway/openvpn-client.ovpn.example`](gateway/openvpn-client.ovpn.example) for an external client template.
 
 ## UI (ThereminQ Jupyter desktop)
 

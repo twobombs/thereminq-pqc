@@ -379,6 +379,19 @@ def detect_key_type(data: bytes) -> tuple:
             return (f"{prefix}public key (PEM)", "public")
         if is_cert:
             return (f"{prefix}X.509 certificate (PEM)", "public")
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(b"#"):
+            continue
+        if line.startswith(b"-----BEGIN OpenVPN "):
+            if b"OpenVPN tls-crypt-v2 server key" in line:
+                return ("OpenVPN tls-crypt-v2 server SECRET key", "secret-key")
+            if b"OpenVPN tls-crypt-v2 client key" in line:
+                return ("OpenVPN tls-crypt-v2 client SECRET key", "secret-key")
+            if b"OpenVPN Static key V1" in line:
+                return ("OpenVPN tls-crypt static SECRET key (V1)", "secret-key")
+            return ("OpenVPN SECRET key", "secret-key")
+        break
     return KEY_TYPES.get(len(data), (f"{len(data)}-byte key material", "unknown"))
 
 
